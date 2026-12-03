@@ -776,11 +776,9 @@
   "此 Bot 模型不在同步范围": "This Bot’s model is outside the sync scope",
   "Ducoro 当前模型\n{0}": "Current model in Ducoro\n{0}",
   "Magpie 期望模型\n{0}": "Desired model in Magpie\n{0}",
-  "未配置": "Not configured",
   "保持当前模型": "Keep the current model",
   "资源库连接器": "Library connectors",
   "{0} · 预计获得：{1}；预计失去插件提供的资源：{2}": "{0} · Expected additions: {1}; plugin resources no longer provided: {2}",
-  "{0} · {1} · {2}": "{0} · {1} · {2}",
   "{0} · {1}": "{0} · {1}",
   "Ducoro 当前权限\n{0}": "Current permissions in Ducoro\n{0}",
   "Magpie 期望 / 撤销后恢复\n{0}": "Desired in Magpie / restored on removal\n{0}",
@@ -800,7 +798,6 @@
   "账户撤销命令": "Remove account connectors",
   "按 Bot 连接器": "Per-Bot connectors",
   "按 Bot 技能": "Per-Bot skills",
-  "{0}：{1}": "{0}: {1}",
   "本地命令可用，执行权限仍需同步时核实": "Local command available; execution permissions still need verification during sync",
   "当前不可用，其他功能可独立同步": "Unavailable; other features can sync independently",
   "草稿已变化，可点击「预览变化」重新核对。": "The draft has changed. Select “Preview changes” to check it again.",
@@ -899,20 +896,12 @@
   "子代理描述或指令内容将更新": "The subagent description or instructions will be updated",
   "子代理定义无法安全映射，需在诊断中处理": "The subagent definition cannot be mapped safely; resolve it in diagnostics",
   "全局指令": "Global instructions",
-  "资源库连接器": "Library connectors",
   "待核实": "Needs verification",
   "正在读取配置并核验…": "Reading and verifying configuration…",
   "尚无记录": "No records yet",
-  "网关连接": "Gateway connection",
-  "模型": "Model",
-  "连接器": "Connectors",
-  "技能": "Skills",
-  "指令": "Instructions",
-  "子代理": "Subagents",
   "账户权限": "Account permissions",
   "已写入并核验": "Written and verified",
   "核验失败": "Verification failed",
-  "已跳过": "Skipped",
   "暂无可核验条目，请先完成一次同步。": "No items to verify yet. Complete a sync first.",
   "正在校验备份…": "Validating backups…",
   "暂无有效备份。": "No valid backups available.",
@@ -934,9 +923,7 @@
   "受影响 Bot（请勾选目标）": "Affected Bots (select targets)",
   "查看应用预览": "Preview application",
   "确认写入草稿": "Confirm draft changes",
-  "关闭": "Close",
   "未选择": "Not selected",
-  "无": "None",
   "自动匹配成功": "Automatic match found",
   "能力存在差异": "Capabilities differ",
   "无法识别模型身份": "Model identity not recognized",
@@ -961,7 +948,6 @@
   "暂无匹配记录；同步后刷新上游列表查看。": "No matching records yet. Sync, then refresh the upstream catalog.",
   "核验时间：{0} · 运行中会话加载状态：待核实": "Verified at: {0} · Running-session loading status: unconfirmed",
   "{0} · {1} · {2}：{3}": "{0} · {1} · {2}: {3}",
-  "{0} · {1}": "{0} · {1}",
   "备份：{0}": "Backup: {0}",
   "校验和：{0}": "Checksum: {0}",
   "当前记录：{0}": "Current records: {0}",
@@ -1114,7 +1100,12 @@
     const pattern = languageFor(language) === 'zh' ? key : ENGLISH[key] ?? key
     return pattern.replace(/\{(\d+)\}/g, (match, index) => index < values.length ? render(values[index], language) : match)
   }
-  const CHINESE = Object.fromEntries(Object.entries(ENGLISH).map(([zh, en]) => [en, zh]))
+  const CHINESE = {}
+  for (const [zh, en] of Object.entries(ENGLISH)) {
+    if (!Object.hasOwn(CHINESE, en) || /[\u3400-\u9fff]/.test(zh) || !/[\u3400-\u9fff]/.test(CHINESE[en])) {
+      CHINESE[en] = zh
+    }
+  }
   function translate(text, language = 'en') {
     if (typeof text !== 'string') return text
     const source = CHINESE[text] ?? text

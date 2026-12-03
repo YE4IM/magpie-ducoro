@@ -11,6 +11,7 @@
     b.className = "secondary";
     b.onclick = async () => {
       b.disabled = true;
+      b.parentElement?.querySelector(".local-error")?.remove();
       try {
         await work();
       } catch (e) {
@@ -713,7 +714,17 @@
             const row = c.changes[Number(check.value)];
             for (const other of checks) {
               const target = c.changes[Number(other.value)];
+              const trialDependency = (trial, related) =>
+                trial.key === "planTrial" &&
+                [trial.before, trial.after].some(
+                  (value) =>
+                    value &&
+                    ((related.key === "botPlansCatalog" && related.target === value.planId) ||
+                      (related.key === "botPlans" && related.target === value.botId)),
+                );
               const depends =
+                trialDependency(row, target) ||
+                trialDependency(target, row) ||
                 (row.key === "botPlans" &&
                   ((target.key === "botPlansCatalog" &&
                     [row.before, row.after].includes(target.target)) ||

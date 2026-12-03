@@ -36,8 +36,8 @@ import { createMcpSync } from "./lib/bridge-mcp.mjs"
 import { createScheduler } from "./lib/bridge-scheduler.mjs"
 import { createSkillSync } from "./lib/bridge-skills.mjs"
 import { createWatchManager } from "./lib/bridge-watch.mjs"
-import { withCommandRecovery } from "./lib/command-recovery.mjs"
 import { createCommandRunner } from "./lib/command-runner.mjs"
+import { withCommandRecovery } from "./lib/command-recovery.mjs"
 import { DEFAULTS } from "./lib/defaults.mjs"
 import { createDiagnostics, removeLegacyReports } from "./lib/diagnostics.mjs"
 import { fileMetrics } from "./lib/file-cache.mjs"
@@ -121,8 +121,13 @@ const createEngine = (input = {}, options = {}) => {
   merge(input?.magpie?.option)
 
   const rawOptions = structuredClone(opts)
-  if (!validateOptions(opts).length) Object.assign(opts, Plans.resolve(opts))
-  const initialInvalidOptions = [...validateOptions(rawOptions), ...validateOptions(opts)]
+  const rawInvalid = validateOptions(rawOptions)
+  let resolvedInvalid = []
+  if (!rawInvalid.length) {
+    Object.assign(opts, Plans.resolve(opts))
+    resolvedInvalid = validateOptions(opts)
+  }
+  const initialInvalidOptions = rawInvalid.length ? rawInvalid : resolvedInvalid
   const progress = createProgress()
   const dryRun = opts.dryRun === true || opts.dryRun === "true"
   const runtimeOpts = { ...opts, dryRun }
@@ -163,6 +168,7 @@ const createEngine = (input = {}, options = {}) => {
   let watching = false
   let stopped = false
   let lifecycleGeneration = 0
+  let startingPromise = null
   let interval = null
   let watchFallback = null
   let wakeFallback = () => {}
@@ -179,6 +185,7 @@ const createEngine = (input = {}, options = {}) => {
   let activeGatewayController = null
   let resourcePlan = null
   let desiredPlan = null
+  let lastMaintainedAt = 0
 
   const gatewayAbortError = () =>
     Object.assign(new Error("gateway sync superseded by a resource change"), {
@@ -199,6 +206,7 @@ const createEngine = (input = {}, options = {}) => {
     log,
     isWatching: () => watching,
     onDirtyFeature: (feature) => dirtyFeatures.add(feature),
+    hasPendingProbes: () => mcp.hasPendingProbes(),
   })
   const { requestRetry, trigger } = scheduler
 
@@ -225,10 +233,20 @@ const createEngine = (input = {}, options = {}) => {
     }
   }
 
+  const DEFER_REASONS = {
+    mcp: "mcp-sync",
+    skills: "skill-sync",
+    gateway: "bot-model-sync",
+    models: "bot-model-sync",
+    accounts: "account-connectors",
+    accountConnectors: "account-connectors",
+    total: "total-sync",
+  }
+
   const operations = createOperationStore({
     getState: () => state,
     save: saveState,
-    onDefer: (ms) => requestRetry("operation-backoff", ms),
+    onDefer: (ms, feature) => requestRetry(DEFER_REASONS[feature] ?? "sync-failed", ms),
   })
 
   // --------------------------------------------------------------- cli
@@ -240,11 +258,28 @@ const createEngine = (input = {}, options = {}) => {
         dryRun,
         rememberSecret,
         log,
-        getGatewaySignal: () => activeGatewayController?.signal,
+        getGatewaySignal: () => null,
         gatewayAbortError,
       }),
     ),
   )
+
+  const gatewayRun = (args, callOptions = {}) => {
+    const gwSignal = activeGatewayController?.signal ?? null
+    const isConn = args[0] === "connections"
+    if (isConn && gwSignal?.aborted) {
+      return Promise.reject(Object.assign(gatewayAbortError(), { outcomeUnknown: false }))
+    }
+    const abortableRead = isConn && ["catalog", "get", "list"].includes(args[1]) && gwSignal
+    if (!abortableRead) return run(args, callOptions)
+    const signal = callOptions.signal ? AbortSignal.any([callOptions.signal, gwSignal]) : gwSignal
+    return run(args, { ...callOptions, signal }).catch((error) => {
+      if (gwSignal.aborted && !callOptions.signal?.aborted) {
+        throw Object.assign(gatewayAbortError(), { outcomeUnknown: true })
+      }
+      throw error
+    })
+  }
 
   const readJsonDetailed = async (path) => {
     try {
@@ -278,7 +313,7 @@ const createEngine = (input = {}, options = {}) => {
 
   // ---------------------------------------------------------- adapters
 
-  const capabilityCatalog = createCapabilityCatalog({ run, log })
+  const capabilityCatalog = createCapabilityCatalog({ run: gatewayRun, log })
   const modelSync = createModelSync({
     operations,
     opts: runtimeOpts,
@@ -295,7 +330,7 @@ const createEngine = (input = {}, options = {}) => {
     opts,
     dryRun,
     paths,
-    run,
+    run: gatewayRun,
     getState: () => state,
     saveState,
     requestRetry,
@@ -338,6 +373,9 @@ const createEngine = (input = {}, options = {}) => {
     isNotFound,
     isSuperseded,
     reconcileCreations: (kind) => creations.reconcileCreations(kind),
+    onProbesSettled: (ok) => {
+      if (ok && !syncing && !scheduler.wasRetryRequested()) scheduler.resetRetryDelay()
+    },
   })
 
   const classifyChange = (path) => {
@@ -529,15 +567,16 @@ const createEngine = (input = {}, options = {}) => {
 
   const syncAllUnlocked = async (reason = "tick") => {
     mcp.setForceProbe(reason === "page-retry")
+    let controls
     try {
       await loadState()
+      controls = await readOperationControls(stateDir)
     } catch (error) {
       diagnostics.retry(error.code)
       log(error.message)
       requestRetry(error.code)
       return
     }
-    const controls = await readOperationControls(stateDir)
     roundRetries = manualRetries.take(state.operations)
     if (roundRetries.size) roundSkillPaths = null
     operations.reset({ controls, retryIds: roundRetries })
@@ -553,21 +592,27 @@ const createEngine = (input = {}, options = {}) => {
     }
     // Resource-library assignment is independent of the model connection.
     // Never keep a deselected resource because onDisconnect=keep/prune=false.
-    let library
-    try {
-      library = await loadLibrary()
-    } catch (e) {
-      log(e.message)
-      requestRetry("library-unreadable")
+    const needsLibrary = wants("mcp") || wants("skills") || wants("total")
+    const needsResourcePlan = wants("mcp") || wants("skills")
+    let library = null
+    if (needsLibrary) {
+      try {
+        library = await loadLibrary()
+      } catch (e) {
+        log(e.message)
+        requestRetry("library-unreadable")
+      }
     }
     if (library) {
       resourcePlan = null
       desiredPlan = null
-      try {
-        resourcePlan = await resolveResourcePlan()
-      } catch (e) {
-        log("resource scope planning failed:", e?.message ?? e)
-        requestRetry("resource-targets")
+      if (needsResourcePlan) {
+        try {
+          resourcePlan = await resolveResourcePlan()
+        } catch (e) {
+          log("resource scope planning failed:", e?.message ?? e)
+          requestRetry("resource-targets")
+        }
       }
       if (resourcePlan) {
         const exported = await readJson(paths.mcp)
@@ -637,13 +682,19 @@ const createEngine = (input = {}, options = {}) => {
       const reviewFile = join(stateDir, "restore-review.json")
       try {
         const review = JSON.parse(await readFile(reviewFile, "utf8"))
-        if (!review.approved) {
+        if (!isPlainObject(review) || !review.approved) {
           log("Restored management records await preview and manual synchronization")
           return true
         }
-        await rm(reviewFile)
+        if (!dryRun) await rm(reviewFile)
       } catch (error) {
-        if (error.code !== "ENOENT") throw error
+        if (error.code !== "ENOENT") {
+          if (error instanceof SyntaxError) {
+            log("restore-review.json is unreadable; pausing synchronization until review is resolved")
+            return true
+          }
+          throw error
+        }
       }
       const changes = dirtyFeatures
       dirtyFeatures = new Set()
@@ -663,6 +714,7 @@ const createEngine = (input = {}, options = {}) => {
       state = emptyState()
       progress.begin(reason, metricsSnapshot())
       diagnostics.begin(reason, roundFeatures)
+      run.beginRound()
       if (!roundFeatures) {
         totalForRound = null
         capabilitiesForRound = null
@@ -682,11 +734,21 @@ const createEngine = (input = {}, options = {}) => {
         if (!roundFeatures && !scheduler.isPending() && !scheduler.wasRetryRequested()) {
           await operations.retire(null)
         }
-        await maintainLocalRecords(stateDir, state, saveState)
+        const nowMs = Date.now()
+        if (
+          !roundFeatures ||
+          !lastMaintainedAt ||
+          nowMs - lastMaintainedAt >= 300_000 ||
+          (state.operations && Object.keys(state.operations).length > 500)
+        ) {
+          await maintainLocalRecords(stateDir, state, saveState)
+          lastMaintainedAt = nowMs
+        }
       }
       await diagnostics.complete({ state, total: totalForRound, capabilities: capabilitiesForRound })
       return true
     } finally {
+      run.endRound()
       // A superseding source event can defer a resource before begin() runs.
       // Carry those requests into the next round; new clicks stay in the queue.
       if (roundRetries) manualRetries.restore(operations.remainingRetries())
@@ -702,7 +764,9 @@ const createEngine = (input = {}, options = {}) => {
       }
       // Probing remote servers must not hold the mutation lock or delay a
       // subsequent Library event. Manual syncs still wait for their diagnostics.
-      if (watching) {
+      if (stopped) {
+        mcp.clearProbes()
+      } else if (watching) {
         if (!scheduler.isPending()) {
           void mcp.drainMcpProbes().catch((e) => {
             log("mcp probe error:", e?.message ?? e)
@@ -737,105 +801,154 @@ const createEngine = (input = {}, options = {}) => {
     ),
   })
 
+  const canonicalPath = async (target) => {
+    const resolved = await realpath(target).catch(() => null)
+    if (resolved) return resolved
+    const missing = []
+    let cursor = target
+    while (dirname(cursor) !== cursor) {
+      missing.unshift(basename(cursor))
+      cursor = dirname(cursor)
+      const parent = await realpath(cursor).catch(() => null)
+      if (parent) return join(parent, ...missing)
+    }
+    return target
+  }
+
   const start = async () => {
+    if (startingPromise) return startingPromise
     if (watching) return
     const generation = ++lifecycleGeneration
     stopped = false
-    // Watch callbacks use canonical directories; source paths must use the same
-    // spelling (macOS /var and /private/var otherwise classify every event as full).
-    await Promise.all(
-      Object.entries(paths).map(async ([key, path]) => {
-        paths[key] = await realpath(path).catch(async () =>
-          join(await realpath(dirname(path)).catch(() => dirname(path)), basename(path)),
-        )
-      }),
-    )
     watching = true
-    try {
-      if (!dryRun) await removeLegacyReports(stateDir)
-      if (!dryRun) {
-        pageService = await createPageService({
-          options: rawOptions,
-          paths,
-          stateDir,
-          run,
-          trigger,
-          getProgress,
-          getReport,
-          getModelCatalog,
-          log,
-        })
-      }
-      await watchManager.refreshWatches()
-      if (!watching || generation !== lifecycleGeneration) return
-      trigger("startup", 0)
-      // Watch failures (OS limits, unsupported recursive watch) must not silently
-      // turn resource changes into a two-minute wait. This path is normally idle.
-      let fallbackRequired = false
-      const poll = createFallbackPoll({
-        fingerprint: () =>
-          sourceFingerprint([
-            paths.bridge,
-            paths.mcp,
-            paths.library,
-            paths.instructions,
-            paths.providers,
-            paths.pluginProviders,
-            paths.skills,
-            paths.librarySkills,
-            ...skills.activeSkillRoots(),
-          ]),
-        refresh: () => watchManager.refreshWatches(),
-        changed: () => {
-          if (fallbackRequired) {
-            skills.invalidateSkillCache()
-            trigger("watch-fallback", 0)
+    const runStart = (async () => {
+      try {
+        // Watch callbacks use canonical directories; source paths must use the same
+        // spelling (macOS /var and /private/var otherwise classify every event as full).
+        await Promise.all(
+          Object.entries(paths).map(async ([key, path]) => {
+            paths[key] = await canonicalPath(path)
+          }),
+        )
+        if (!watching || generation !== lifecycleGeneration) return
+        if (!dryRun) await removeLegacyReports(stateDir)
+        if (!watching || generation !== lifecycleGeneration) return
+        const hasInvalidPort = initialInvalidOptions.some((item) => item.field === "servicePort")
+        if (!dryRun && !hasInvalidPort) {
+          const svc = await createPageService({
+            options: rawOptions,
+            paths,
+            stateDir,
+            run,
+            trigger,
+            getProgress,
+            getReport,
+            getModelCatalog,
+            log,
+          })
+          if (!watching || generation !== lifecycleGeneration) {
+            await svc.close()
+            return
           }
-        },
-      })
-      await poll()
-      if (!watching || generation !== lifecycleGeneration) return
-      const checkFallback = async () => {
-        if (!watching || generation !== lifecycleGeneration || checkingFallback) return
-        clearTimeout(watchFallback)
-        watchFallback = null
-        checkingFallback = true
-        let delay = 1000
-        try {
-          fallbackRequired = watchDegraded
-          delay = await poll()
-        } catch (e) {
-          log("watch fallback scan deferred:", e?.message ?? e)
-        } finally {
-          checkingFallback = false
+          pageService = svc
+        } else if (!dryRun && hasInvalidPort) {
+          log("invalid servicePort option; page service not started")
         }
-        if (watching && generation === lifecycleGeneration) {
+        await watchManager.refreshWatches()
+        if (!watching || generation !== lifecycleGeneration) {
+          watchManager.closeAll()
+          return
+        }
+        trigger("startup", 0)
+        // Watch failures (OS limits, unsupported recursive watch) must not silently
+        // turn resource changes into a two-minute wait. This path is normally idle.
+        let fallbackRequired = false
+        let lastFallbackWake = 0
+        const poll = createFallbackPoll({
+          fingerprint: () =>
+            sourceFingerprint([
+              paths.bridge,
+              paths.mcp,
+              paths.library,
+              paths.instructions,
+              paths.providers,
+              paths.pluginProviders,
+              paths.skills,
+              paths.librarySkills,
+              ...skills.activeSkillRoots(),
+            ]),
+          refresh: () => watchManager.refreshWatches(),
+          changed: () => {
+            if (fallbackRequired) {
+              skills.invalidateSkillCache()
+              trigger("watch-fallback", 0)
+            }
+          },
+        })
+        if (watchDegraded) {
+          await poll({ skipRefresh: true, backoff: false })
+          if (!watching || generation !== lifecycleGeneration) return
+        }
+        const checkFallback = async () => {
+          if (!watching || generation !== lifecycleGeneration || checkingFallback) return
           clearTimeout(watchFallback)
-          watchFallback = setTimeout(checkFallback, watchDegraded ? delay : 300000)
+          watchFallback = null
+          checkingFallback = true
+          let delay = 1000
+          try {
+            fallbackRequired = watchDegraded
+            if (watchDegraded) {
+              delay = await poll({ backoff: true })
+            } else {
+              await watchManager.refreshWatches()
+              poll.reset()
+            }
+          } catch (e) {
+            log("watch fallback scan deferred:", e?.message ?? e)
+          } finally {
+            checkingFallback = false
+          }
+          if (watching && generation === lifecycleGeneration) {
+            if (!watchDegraded) poll.reset()
+            clearTimeout(watchFallback)
+            watchFallback = setTimeout(checkFallback, watchDegraded ? delay : 300000)
+            watchFallback.unref?.()
+          }
+        }
+        wakeFallback = () => {
+          if (!watching || generation !== lifecycleGeneration || checkingFallback) return
+          poll.reset()
+          const now = Date.now()
+          const wait =
+            lastFallbackWake && now - lastFallbackWake < 1000
+              ? 1000 - (now - lastFallbackWake)
+              : 0
+          lastFallbackWake = now + wait
+          clearTimeout(watchFallback)
+          watchFallback = setTimeout(checkFallback, wait)
           watchFallback.unref?.()
         }
-      }
-      wakeFallback = () => {
-        if (!watching || generation !== lifecycleGeneration || checkingFallback) return
-        clearTimeout(watchFallback)
-        watchFallback = setTimeout(checkFallback, 0)
+        watchFallback = setTimeout(checkFallback, watchDegraded ? 1000 : 300000)
         watchFallback.unref?.()
+        interval = setInterval(() => {
+          void watchManager.refreshWatches()
+          trigger("interval", 0)
+        }, Math.max(30_000, Number(opts.intervalMs) || DEFAULTS.intervalMs))
+        interval.unref?.()
+        log(`bridge started (state: ${stateFile}, dry-run: ${dryRun})`)
+      } catch (error) {
+        if (startingPromise === runStart) startingPromise = null
+        await stop({ fromStart: true })
+        throw error
+      } finally {
+        if (startingPromise === runStart) startingPromise = null
       }
-      watchFallback = setTimeout(checkFallback, 1000)
-      watchFallback.unref?.()
-      interval = setInterval(() => {
-        void watchManager.refreshWatches()
-        trigger("interval", 0)
-      }, Math.max(30_000, Number(opts.intervalMs) || DEFAULTS.intervalMs))
-      interval.unref?.()
-      log(`bridge started (state: ${stateFile}, dry-run: ${dryRun})`)
-    } catch (error) {
-      await stop()
-      throw error
-    }
+    })()
+    startingPromise = runStart
+    return runStart
   }
 
-  const stop = async () => {
+  const stop = async ({ fromStart = false } = {}) => {
     lifecycleGeneration++
     stopped = true
     watching = false
@@ -844,10 +957,18 @@ const createEngine = (input = {}, options = {}) => {
     clearTimeout(watchFallback)
     interval = watchFallback = null
     interruptGatewayReads()
+    mcp.clearProbes()
     watchManager.closeAll()
     const svc = pageService
     pageService = null
     await svc?.close()
+    if (!fromStart && startingPromise) {
+      await startingPromise.catch(() => {})
+      const lateSvc = pageService
+      pageService = null
+      await lateSvc?.close()
+      watchManager.closeAll()
+    }
     await watchManager.waitForRefresh()
     await scheduler.waitForActiveRun()
     mcp.clearProbes()
@@ -864,6 +985,7 @@ const createEngine = (input = {}, options = {}) => {
     manualRetries.clear()
     disconnectNoted = false
     gatewayMissingSince = null
+    lastMaintainedAt = 0
   }
 
   return {

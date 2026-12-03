@@ -308,6 +308,7 @@
     }
 
     let undoDraft = null;
+    let editDebounce;
     let draftWrite=Promise.resolve(),draftTimer,pendingDraft=null,draftTouched=false;
     const draftStatus=document.createElement('span');draftStatus.setAttribute('role','status');
     $('save-bar').querySelector('.save-status').append(draftStatus);
@@ -323,9 +324,10 @@
       return draftWrite;
     };
     const project = options => Object.fromEntries(EDITABLE_KEYS.map(key => [key, options[key]]));
-    const persistDraft = (edited = null, collectError = null) => {
+    const persistDraft = (edited = null, collectError = null, knownChanged = null) => {
       if(!ready || busy)return;
-      if(!hasChanges(edited, collectError)&&!globalThis.DucoroPlanEditor?.snapshot()?.dirty){if(!draftTouched)return;draftTouched=false;pendingDraft={clear:true};clearTimeout(draftTimer);draftTimer=setTimeout(()=>void flushDraft(),350);return;}
+      const changed = knownChanged ?? hasChanges(edited, collectError);
+      if(!changed && !globalThis.DucoroPlanEditor?.snapshot()?.dirty){if(!draftTouched)return;draftTouched=false;pendingDraft={clear:true};clearTimeout(draftTimer);draftTimer=setTimeout(()=>void flushDraft(),350);return;}
       draftTouched=true;
       try{
         if (collectError) throw collectError;
@@ -342,9 +344,9 @@
       if(!matchesDraftBase(saved.base,baseline))return message(t('配置已变化，旧草稿未恢复'));
       DucoroWorkspace.stage({...collect(),...saved.options});globalThis.DucoroPlanEditor?.restore(saved.editor);}catch(error){message(t(error.localizedMessage??error.message),true);}};
     undoButton.onclick=()=>{if(undoDraft){const value=undoDraft;undoDraft=null;populate(optionsForDisplay(value),true);dirty();document.dispatchEvent(new Event('ducoro-workspace'));}};
-    addEventListener('pagehide',()=>{persistDraft();void flushDraft();});
+    addEventListener('pagehide',()=>{clearTimeout(editDebounce);persistDraft();void flushDraft();});
     document.addEventListener('ducoro-editor-change',()=>{dirty();persistDraft();});
-    globalThis.DucoroWorkspace = { collect, saved: () => structuredClone(baseline), ready: () => ready && !busy, dirty: () => hasChanges(), stage(options) { if (!ready || busy) throw DucoroI18n.error(t("请等待当前操作完成")); undoDraft=collect(); populate(optionsForDisplay(options), true); $("save-bar").hidden = false; dirty(); message(t("修改已加入草稿，请预览并保存。")); document.dispatchEvent(new Event("ducoro-workspace")); } };
+    globalThis.DucoroWorkspace = { collect, saved: () => structuredClone(baseline), ready: () => ready && !busy, dirty: () => hasChanges(), stage(options) { if (!ready || busy) throw DucoroI18n.error(t("请等待当前操作完成")); clearTimeout(editDebounce); undoDraft=collect(); populate(optionsForDisplay(options), true); $("save-bar").hidden = false; dirty(); message(t("修改已加入草稿，请预览并保存。")); document.dispatchEvent(new Event("ducoro-workspace")); } };
 
     function hasChanges(edited = null, collectError = null) {
       if (!ready) return false;
@@ -365,6 +367,7 @@
 
     function dirty() {
       if (!ready || busy) return;
+      clearTimeout(editDebounce);
       let edited = null;
       let collectError = null;
       try {
@@ -372,19 +375,20 @@
       } catch (error) {
         collectError = error;
       }
-      const changed = hasChanges(edited, collectError);
+      const editorDirty = Boolean(globalThis.DucoroPlanEditor?.snapshot()?.dirty);
+      const changedCount = edited
+        ? EDITABLE_KEYS.filter(key => JSON.stringify(edited[key]) !== JSON.stringify(baseline[key])).length
+        : null;
+      const changed = editorDirty || Boolean(collectError) || changedCount > 0;
       if (edited) { try { DucoroResources.updateSettings(edited); } catch {} }
       undoButton.disabled=!undoDraft;
-      const editorDirty=globalThis.DucoroPlanEditor?.snapshot()?.dirty;
-      const changeCount = edited
-        ? EDITABLE_KEYS.filter(key => JSON.stringify(edited[key]) !== JSON.stringify(baseline[key])).length
-        : t("待校验");
+      const changeCount = changedCount ?? t("待校验");
       DucoroI18n.setText(
         $("dirty-state"),
         editorDirty ? t("方案编辑待加入配置；预览时将一并处理") : changed ? t`${changeCount} 类设置待保存 · Bot 影响请预览确认` : t("设置与已读取配置一致"),
       );
       $("save").disabled = !changed;
-      persistDraft(edited, collectError);
+      persistDraft(edited, collectError, changed);
     }
 
     function setBusy(value) {
@@ -439,6 +443,7 @@
 
     async function save() {
       try {
+        clearTimeout(editDebounce);
         await globalThis.DucoroPlanEditor?.commit();
         const edited = validateFields(collect());
         setBusy(true);
@@ -687,6 +692,11 @@
         event.target.matches?.('input[type="search"],#bot-filter,#catalog-search') ||
         event.target.closest?.('.resource-search,[data-local-controls="true"]')
       ) return;
+      if (event.type === "input" && event.target.matches?.('textarea,input:not([type="checkbox"]):not([type="radio"])')) {
+        clearTimeout(editDebounce);
+        editDebounce = setTimeout(dirty, 120);
+        return;
+      }
       dirty();
     };
     document.addEventListener("input", onEdit);
@@ -724,6 +734,7 @@
     $("catalog-search").addEventListener("input", renderCatalog);
     $("preview").addEventListener("click", async () => {
       try {
+        clearTimeout(editDebounce);
         await globalThis.DucoroPlanEditor?.commit();
         const edited = validateFields(collect());
         setBusy(true);

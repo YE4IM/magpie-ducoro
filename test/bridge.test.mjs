@@ -48,22 +48,32 @@ function fakeCli() {
     if (args[1] === 'get') return respond(state.route);
     if (args[1] === 'list') return respond(state.route ? [state.route] : []);
     if (args[1] === 'catalog') return respond([]);
-    if (args[1] === 'add-apikey') {
-      if (args.includes('--capability-refs')) throw Error('Unexpected empty capability references on creation');
+    if (args[1] === 'add-apikey' || args[1] === 'update-apikey') {
+      if (args[1] === 'add-apikey' && args.includes('--capability-refs')) throw Error('Unexpected empty capability references on creation');
       if (readFileSync(0, 'utf8').trim() !== 'test-secret') throw Error('Missing stdin');
-      state.route = { slug: option('--slug'), baseUrl: option('--base-url'), defaultModel: option('--model'), models: option('--models').split(',') };
+      state.route = {
+        slug: args[1] === 'add-apikey' ? option('--slug') : args[2],
+        baseUrl: option('--base-url'),
+        defaultModel: args.includes('--model') ? option('--model') : '',
+        models: args.includes('--models') ? option('--models').split(',').filter(Boolean) : [],
+      };
       save();
       return respond(state.route);
     }
   }
   if (args.join(' ') === 'agent list') return respond(state.bots);
   if (args[0] === 'info') return respond({});
+  if (args[0] === 'credentials' && args[1] === 'put') return respond({ ok: true });
   if (args[0] === 'mcp' && args[1] === 'catalog') return respond([]);
   const scoped = args[0] === 'agent' && args[1] === 'mcp';
   if (args[0] === 'mcp' || scoped) {
     const action = args[scoped ? 2 : 1];
     const scope = scoped ? args[3] : 'global';
     const slug = args[scoped ? 4 : 2];
+    if (scoped && !state.bots.some(bot => bot.id === scope)) {
+      respond({ error: { code: 'not_found', message: `Agent ${scope} not found` } });
+      process.exit(1);
+    }
     const servers = state.mcp[scope] ??= {};
     if (action === 'list') return respond({ servers: Object.values(servers) });
     if (action === 'show') return respond(servers[slug] ?? null);
@@ -372,4 +382,81 @@ test('a skill scan produces compatible content and permission fingerprints', asy
   const installed = await skillVerificationFingerprints(directory, {}, { managed: false });
   assert.equal(installed.content, managed.content);
   assert.equal(installed.full, managed.privateModes);
+});
+
+test('deleted Bot does not deadlock global MCP sync', async t => {
+  const f = await fixture(t);
+  await f.engine({ mcpScope: 'agents', targetAgents: ['agt-alpha'] }).syncAll();
+  const before = await f.snapshot();
+  assert.ok(before.mcp['agt-alpha:magpie-glossary']);
+
+  const cliStatePath = join(f.paths.bridge, '..', 'cli-state.json');
+  const cliState = JSON.parse(await readFile(cliStatePath, 'utf8'));
+  cliState.bots = cliState.bots.filter(bot => bot.id !== 'agt-alpha');
+  delete cliState.mcp['agt-alpha'];
+  await f.write(cliStatePath, cliState);
+
+  await f.engine({ mcpScope: 'global' }).syncAll();
+  const after = await f.snapshot();
+  assert.equal(after.mcp['agt-alpha:magpie-glossary'], undefined);
+  assert.ok(after.mcp['global:magpie-glossary']);
+});
+
+test('connection sync with null defaultModel does not rewrite connection on second round', async t => {
+  const f = await fixture(t);
+  await f.write(f.paths.bridge, { gateway: { url, key: 'test-secret' }, model: null, models: ['baseline'] });
+  const options = { ...fixtureOptions, syncMcp: false, syncConnection: true, officialProviders: [] };
+  const engine = f.engine(options);
+  await engine.syncAll();
+  const firstUpdates = (await f.commands()).filter(args => args[1] === 'update-apikey').length;
+  assert.equal(firstUpdates, 0);
+
+  const countBeforeSecond = (await f.commands()).length;
+  await engine.syncAll();
+  const secondCommands = (await f.commands()).slice(countBeforeSecond);
+  assert.equal(secondCommands.some(args => args[1] === 'update-apikey' || args[1] === 'add-apikey'), false);
+});
+
+test('syncMcp deduplicates credentials put across multiple Bots in the same round', async t => {
+  const f = await fixture(t);
+  const shared = { name: 'shared-mcp', transport: 'http', url, agents: ['ducoro'] };
+  await f.write(f.paths.library, { mcp: [shared], skills: [], subagents: null, instructions: null });
+  await f.write(f.paths.mcp, { mcpServers: { 'shared-mcp': { type: 'http', url, headers: { Authorization: 'Bearer a,b' } } } });
+
+  await f.engine({ mcpScope: 'agents', targetAgents: botIds }).syncAll();
+  const credPuts = (await f.commands()).filter(args => args[0] === 'credentials' && args[1] === 'put');
+  assert.equal(credPuts.length, 1);
+  const snap = await f.snapshot();
+  assert.ok(snap.mcp['agt-alpha:magpie-shared-mcp']);
+  assert.ok(snap.mcp['agt-beta:magpie-shared-mcp']);
+});
+
+test('regression: deferred account operation retries scope to mcp without marking all features sync-failed', async t => {
+  const f = await fixture(t);
+  await f.write(f.paths.library, { mcp: [], skills: [], subagents: null, instructions: null });
+  const engine = f.engine({
+    accountConnectors: { 'agt-alpha': { github: { allow: ['read'], deny: [] } } },
+    syncMcp: true,
+    syncSkills: false,
+    syncConnection: false,
+    syncAgentModels: false,
+    syncInstructions: false,
+    syncSubagents: false,
+  });
+
+  // Seed a temporary failed operation for 'accounts' whose nextRetryAt is in the future.
+  const { createOperationStore } = await import('../lib/operation-store.mjs');
+  const { saveManagedState } = await import('../lib/state-store.mjs');
+  const seededState = { v: 2, connection: null, mcp: {}, skills: {}, accountConnectors: {}, operations: {} };
+  const store = createOperationStore({ getState: () => seededState, save: async () => {} });
+  const opId = await store.begin('accounts', 'agt-alpha', 'github', { want: { allow: ['read'], deny: [] }, resolution: undefined }, ['account-catalog']);
+  await store.finish(opId, false, [], { errorCode: 'ETIMEDOUT', message: 'timed out' });
+  await saveManagedState(f.stateFile, seededState);
+
+  // Run syncAll: account operation defers via DEFER_REASONS['accounts'] -> 'account-connectors', NOT 'sync-failed'.
+  // Verify through diagnostics report that issue code is 'account-connectors', not 'sync-failed'.
+  await engine.syncAll('tick');
+  const report = engine.getReport();
+  assert.equal(report.issues.some(i => i.code === 'sync-failed'), false);
+  assert.equal(report.issues.some(i => i.code === 'account-connectors'), true);
 });

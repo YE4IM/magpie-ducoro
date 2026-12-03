@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -441,4 +441,99 @@ test('degraded watch fallback does not amplify timers across poll cycles', async
   // Initial 1000ms timer plus at most one rescheduled 2000ms backoff timer (never exponential 2^N).
   assert.ok(fallbackDelays.length >= 1 && fallbackDelays.length <= 3, `unexpected fallback timer count: ${fallbackDelays.length}`);
   assert.equal(reportWhileRunning.issues.some(issue => issue.code === 'watch-error' || issue.code === 'watch-missing'), true);
+});
+
+test('dryRun preserves approved restore-review.json and invalid servicePort degrades safely', async t => {
+  const f = await setupFixture(t, { dryRun: true, servicePort: 80 });
+  const reviewPath = join(f.stateDir, 'restore-review.json');
+  await writeFile(reviewPath, JSON.stringify({ pending: true, approved: true, at: new Date().toISOString() }));
+
+  const engine = f.create();
+  await engine.start();
+  await engine.syncAll();
+  await engine.stop();
+
+  const stillThere = JSON.parse(await readFile(reviewPath, 'utf8'));
+  assert.equal(stillThere.approved, true);
+
+  const fLive = await setupFixture(t, { dryRun: false, servicePort: 80, syncMcp: true });
+  const liveEngine = fLive.create();
+  t.after(() => liveEngine.stop());
+  await liveEngine.start();
+  await liveEngine.syncAll();
+  assert.equal(liveEngine.getReport().issues.some(issue => issue.code === 'options-invalid'), true);
+  await liveEngine.stop();
+});
+
+test('stop during concurrent start cleans up resources without blocking on pending MCP probes', async t => {
+  const port = await freePort();
+  const f = await setupFixture(t, { servicePort: port, syncMcp: true });
+  const cliPath = join(f.directory, 'ducoro-cli');
+  const origCli = await readFile(cliPath, 'utf8');
+  await writeFile(
+    cliPath,
+    origCli.replace("if (action === 'probe') return respond({ tools: [] });", "if (action === 'probe') return setTimeout(() => respond({ tools: [] }), 4000);"),
+    { mode: 0o700 },
+  );
+
+  const engine = f.create();
+  t.after(() => engine.stop());
+
+  // Concurrent start() + immediate stop() should settle cleanly and release port.
+  const startPromise = engine.start();
+  const stopPromise = engine.stop();
+  await Promise.all([startPromise, stopPromise]);
+  assert.deepEqual(engine.watchedPaths, []);
+
+  // Re-bind the same port to confirm no HTTP listener leaked.
+  const probeSocket = net.createServer();
+  await new Promise((resolve, reject) => {
+    probeSocket.once('error', reject);
+    probeSocket.listen(port, '127.0.0.1', () => probeSocket.close(err => (err ? reject(err) : resolve())));
+  });
+});
+
+test('symlinked skill directory detects realpath changes and retries orphaned renamed skill removal', async t => {
+  const port = await freePort();
+  const f = await setupFixture(t, { servicePort: port, syncSkills: true });
+  const realSkillDir = join(f.directory, 'real-skill-target');
+  await mkdir(realSkillDir, { recursive: true });
+  await writeFile(join(realSkillDir, 'SKILL.md'), '---\nname: sym-skill\n---\n# Initial\n');
+  await symlink(realSkillDir, join(f.paths.librarySkills, 'sym-skill'));
+  await writeFile(f.paths.library, JSON.stringify({
+    mcp: [],
+    skills: [{ name: 'sym-skill', agents: ['ducoro'] }],
+    subagents: null,
+    instructions: null,
+  }));
+
+  const engine = f.create();
+  try {
+    await engine.start();
+    const waitUntil = async (fn, msg) => {
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        if (await fn()) return;
+        await new Promise(resolve => setTimeout(resolve, 40));
+      }
+      assert.fail(msg);
+    };
+    await waitUntil(async () => Boolean((await f.snapshot()).skills['global:sym-skill']), 'initial symlink skill sync');
+    const firstHash = (await f.snapshot()).skills['global:sym-skill'].hash;
+
+    await writeFile(join(realSkillDir, 'SKILL.md'), '---\nname: sym-skill\n---\n# Updated via symlink\n');
+    await waitUntil(async () => {
+      const h = (await f.snapshot()).skills['global:sym-skill']?.hash;
+      return Boolean(h && h !== firstHash);
+    }, 'symlink skill change detected');
+  } finally {
+    await engine.stop();
+  }
+
+  // Orphaned old skill entry after manifest rename is retried and cleaned up even when new name hash matches.
+  const orphanState = await f.snapshot();
+  orphanState.skills['global:old-sym-skill'] = { scope: 'global', name: 'old-sym-skill', sourceName: 'sym-skill', hash: 'old-h', dir: realSkillDir };
+  await saveManagedState(f.stateFile, orphanState);
+  await f.create().syncAll();
+  assert.equal((await f.snapshot()).skills['global:old-sym-skill'], undefined);
 });

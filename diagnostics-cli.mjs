@@ -4,6 +4,7 @@
 import { spawn } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 import { realpath } from 'node:fs/promises'
+import { StringDecoder } from 'node:string_decoder'
 import './ui/i18n.js'
 const translator = language => (strings, ...values) => {
   if (typeof strings === 'string') return globalThis.DucoroI18n.translate(strings, language);
@@ -35,6 +36,8 @@ export async function checkDaemon({ cli = 'ducoro-cli', timeoutMs = 5000, langua
   return new Promise(resolve => {
     let settled = false
     let stdout = ''
+    let stdoutBytes = 0
+    const decoder = new StringDecoder('utf8')
     const finish = value => { if (!settled) { settled = true; clearTimeout(timer); resolve(value) } }
     let child
     let timer
@@ -42,11 +45,14 @@ export async function checkDaemon({ cli = 'ducoro-cli', timeoutMs = 5000, langua
     catch { finish({ status: 'unavailable', code: 'cli-unavailable', nextAction: t('确认 Ducoro CLI 已安装且命令路径可用。') }); return }
     timer = setTimeout(() => { child.kill('SIGKILL'); finish({ status: 'unavailable', code: 'daemon-timeout', nextAction: t('确认 Ducoro 正在运行，然后重新检查。') }) }, timeoutMs)
     child.stdout.on('data', chunk => {
-      if (stdout.length + chunk.length > 2 * 1024 * 1024) { child.kill('SIGKILL'); finish({ status: 'unavailable', code: 'daemon-invalid', nextAction: t('Ducoro 返回了无法识别的状态，请检查 CLI 版本。') }); return }
-      stdout += chunk.toString()
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      if (stdoutBytes + buf.length > 2 * 1024 * 1024) { child.kill('SIGKILL'); finish({ status: 'unavailable', code: 'daemon-invalid', nextAction: t('Ducoro 返回了无法识别的状态，请检查 CLI 版本。') }); return }
+      stdoutBytes += buf.length
+      stdout += decoder.write(buf)
     })
     child.on('error', () => finish({ status: 'unavailable', code: 'cli-unavailable', nextAction: t('确认 Ducoro CLI 已安装且命令路径可用。') }))
     child.on('close', code => {
+      stdout += decoder.end()
       let value
       try { value = JSON.parse(stdout) } catch {}
       const okay = code === 0 && value && typeof value === 'object' && !Array.isArray(value) && !value.error && typeof value.serverVersion === 'string' && value.serverVersion.length > 0

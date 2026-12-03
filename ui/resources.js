@@ -90,8 +90,10 @@ if (typeof document !== "undefined") {
     let draftRevision = 0;
     let refreshController = null;
     let comparisonRequest = 0;
+    let draftEditTimer;
 
     const invalidateComparison = () => {
+      clearTimeout(draftEditTimer);
       ++draftRevision;
       comparisonState = "stale";
       applyFilters();
@@ -106,6 +108,11 @@ if (typeof document !== "undefined") {
         event.target.id === "bot-filter" ||
         event.target.closest?.('.resource-search,[data-local-controls="true"]')
       ) {
+        return;
+      }
+      if (event.type === "input" && event.target.matches?.('textarea,input:not([type="checkbox"]):not([type="radio"])')) {
+        clearTimeout(draftEditTimer);
+        draftEditTimer = setTimeout(invalidateComparison, 120);
         return;
       }
       invalidateComparison();
@@ -147,7 +154,7 @@ if (typeof document !== "undefined") {
       return check;
     };
 
-    function libraryField(bot, key, title, scopeKey) {
+    function libraryField(bot, key, title, scopeKey, initialResolved = null) {
       const box = el("div", undefined, "resource-field");
       box.dataset.setting = key;
       box.append(el("h3", title));
@@ -211,10 +218,13 @@ if (typeof document !== "undefined") {
       const effectiveNote = el("p", undefined, "effective-summary");
       box.append(effectiveNote);
 
-      function summary() {
+      function summary(precomputed = null) {
         const count = draft.resourceAssignments[bot.id]?.[key]?.length ?? 0;
         DucoroI18n.setText(details.querySelector("summary"), t`已选择 ${count} 项`);
-        const resolved = DucoroPlans.resolve(draft);
+        let resolved = precomputed;
+        if (!resolved) {
+          try { resolved = DucoroPlans.resolve(draft); } catch { resolved = draft; }
+        }
         const effective =
           draft[scopeKey] === "global"
             ? all.map((x) => x.name)
@@ -272,7 +282,7 @@ if (typeof document !== "undefined") {
       notes.append(details, evidence);
       box.append(mode, notes);
       sync();
-      summary();
+      summary(initialResolved);
       return box;
     }
 
@@ -684,13 +694,19 @@ if (typeof document !== "undefined") {
       const failedIds = new Set(issues.flatMap((issue) => issue.targets ?? []));
       const awaiting = ["conflict", "unavailable"].includes(filter) && comparisonState !== "ready";
       let visible = 0;
+      let dirtyCount = 0;
 
       for (const card of $("assignments").children) {
         const id = card.dataset.botId;
         const bot = botsById.get(id);
         const row = rowsById.get(id);
+        const isChanged = changedBot(id);
+        if (bot && isChanged) dirtyCount++;
+        const projected = bot
+          ? globalThis.DucoroBotSummary.project(draft, data, bot, equipmentCounts.get(bot.id))
+          : null;
         const flags = {
-          changed: changedBot(id),
+          changed: isChanged,
           conflict: row?.accounts?.some((x) => x.action === "conflict"),
           unavailable: row?.model?.status === "unavailable",
           failed:
@@ -709,10 +725,7 @@ if (typeof document !== "undefined") {
         if (status) {
           const messages = [];
           if (flags.failed) messages.push(t("同步失败 / 待核实"));
-          if (bot) {
-            const projected = globalThis.DucoroBotSummary.project(draft, data, bot);
-            if (projected.unavailable) messages.push(t("所选资源含不可用项"));
-          }
+          if (projected?.unavailable) messages.push(t("所选资源含不可用项"));
           if (comparisonState === "ready" && flags.conflict) messages.push(t("有权限冲突"));
           if (comparisonState === "ready" && flags.unavailable) messages.push(t("模型不可用"));
           if (
@@ -740,7 +753,7 @@ if (typeof document !== "undefined") {
                   : t("差异待检查");
           DucoroI18n.setText(check, checkText);
         }
-        updateBotSummary(card, bot);
+        updateBotSummary(card, bot, projected);
         card.hidden = !(
           `${bot?.name} ${id}`.toLowerCase().includes(query) &&
           (filter === "all" || awaiting || flags[filter])
@@ -763,7 +776,6 @@ if (typeof document !== "undefined") {
               ? t("草稿已变化，差异检查已过期。")
               : t("差异正在读取或尚未检查。");
       DucoroI18n.setText($("comparison-state"), comparisonNote);
-      const dirtyCount = data?.bots?.filter((x) => changedBot(x.id)).length ?? 0;
       const filterSuffix =
         filter === "failed" ? t("（依据最近报告与预览，先刷新诊断确认）") : "";
       DucoroI18n.setText(
@@ -892,14 +904,16 @@ if (typeof document !== "undefined") {
       }
     };
 
-    function updateBotSummary(card, bot) {
+    function updateBotSummary(card, bot, precomputed = null) {
       if (!bot) return;
-      const summary = globalThis.DucoroBotSummary.project(
-        draft,
-        data,
-        bot,
-        equipmentCounts.get(bot.id),
-      );
+      const summary =
+        precomputed ??
+        globalThis.DucoroBotSummary.project(
+          draft,
+          data,
+          bot,
+          equipmentCounts.get(bot.id),
+        );
       for (const [selector, text] of [
         [".bot-connectors", summary.connectors],
         [".bot-skills", summary.skills],
@@ -957,6 +971,8 @@ if (typeof document !== "undefined") {
         if (node === cursor) cursor = cursor.nextElementSibling;
         else $("assignments").insertBefore(node, cursor);
       };
+      let resolvedDraft = draft;
+      try { resolvedDraft = DucoroPlans.resolve(draft); } catch {}
 
       for (const bot of data.bots) {
         const signature =
@@ -1046,12 +1062,12 @@ if (typeof document !== "undefined") {
         }
 
         const grid = el("div", undefined, "resource-grid bot-resource-grid");
-        const connectors = libraryField(bot, "mcp", t("连接器"), "mcpScope");
+        const connectors = libraryField(bot, "mcp", t("连接器"), "mcpScope", resolvedDraft);
         accountField(bot, connectors);
         grid.append(
           alignResourceField(modelField(bot)),
           alignResourceField(connectors),
-          alignResourceField(libraryField(bot, "skills", t("技能"), "skillsScope")),
+          alignResourceField(libraryField(bot, "skills", t("技能"), "skillsScope", resolvedDraft)),
         );
         content.append(grid);
 
@@ -1247,14 +1263,6 @@ if (typeof document !== "undefined") {
             bots: next.bots ?? data?.bots ?? null,
             library: next.library ?? data?.library ?? null,
           };
-          if (next.bots) {
-            const ids = new Set(next.bots.map((x) => x.id));
-            for (const key of ["resourceAssignments", "botModels", "accountConnectors"]) {
-              for (const id of Object.keys(draft[key] ?? {})) {
-                if (!ids.has(id)) delete draft[key][id];
-              }
-            }
-          }
           comparison = null;
           comparisonState = "idle";
           render();
