@@ -8,7 +8,7 @@
 
 通过 Magpie 插件，为 Ducoro Bot 配置并同步模型、连接器、技能和指令。
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-2563EB?style=flat&labelColor=1F2A37)](./LICENSE) [![Version: 0.4.11](https://img.shields.io/badge/Version-0.4.11-D9381E?style=flat&labelColor=1F2A37)](./package.json) [![Language: JavaScript](https://img.shields.io/badge/Language-JavaScript-0E8274?style=flat&labelColor=1F2A37)](./lib/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-2563EB?style=flat&labelColor=1F2A37)](./LICENSE) [![Version: 0.4.12](https://img.shields.io/badge/Version-0.4.12-D9381E?style=flat&labelColor=1F2A37)](./package.json) [![Language: JavaScript](https://img.shields.io/badge/Language-JavaScript-0E8274?style=flat&labelColor=1F2A37)](./lib/)
 
 [前往快速开始](#快速开始)
 
@@ -28,13 +28,13 @@
 
 ## 安装
 
-在 Magpie 中打开「插件 → 添加插件」，输入 `github:YE4IM/magpie-ducoro#v0.4.11`。也可以在终端使用 Magpie CLI。
+在 Magpie 中打开「插件 → 添加插件」，输入 `github:YE4IM/magpie-ducoro#v0.4.12`。也可以在终端使用 Magpie CLI。
 
 ```bash
-magpie plugin add github:YE4IM/magpie-ducoro#v0.4.11
+magpie plugin add github:YE4IM/magpie-ducoro#v0.4.12
 ```
 
-如果使用源码归档，先解压，再通过绝对路径添加解压后的目录。切换版本前，请先停止当前插件宿主。[v0.4.11 发布页](https://github.com/YE4IM/magpie-ducoro/releases/tag/v0.4.11)
+如果使用源码归档，先解压，再通过绝对路径添加解压后的目录。切换版本前，请先停止当前插件宿主。[v0.4.12 发布页](https://github.com/YE4IM/magpie-ducoro/releases/tag/v0.4.12)
 
 ## 快速开始
 

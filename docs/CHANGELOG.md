@@ -2,6 +2,29 @@
 
 [**English**](./CHANGELOG.md) | [中文](./CHANGELOG-zh-CN.md)
 
+## [v0.4.12](https://github.com/YE4IM/magpie-ducoro/compare/v0.4.11...v0.4.12) - 2026-12-03
+
+Harden sync persistence, timeout handling, read-back verification, and plugin UI responsiveness while speeding up connector and skill syncs.
+
+### Changed
+
+- Run MCP connector probes, revocations, updates, skill bundle scans, and artifact staging with bounded concurrency, and reuse a single skill scan across preview, sync, and read-back verification instead of hashing the same files repeatedly.
+- Keep the plugin page responsive during inspection and editing by skipping unnecessary catalog loads on single-Bot inspections, extending healthy capability-catalog caching, debouncing text inputs, and avoiding redundant UI state cloning.
+- Persist local state, drafts, and backup metadata through atomic file writes, serialize backup restore and delete operations, and throttle background record cleanup while skipping unnecessary byte scans.
+
+### Fixed
+
+- Enforce per-caller timeouts in shared read requests, recover cleanly from interrupted gateway or account commands, and abort in-flight page-service verification runs when the host closes.
+- Fix sync and verification edge cases: explicitly clear non-empty account connector deny lists, keep model connection specs stable across previews, handle `defaultModel: null` and disconnected gateways during read-back, detect symlink and permission changes in watch fallback, clean up managed profiles and files for deleted Bots, and preserve deleted-Bot ordering in previews.
+- Guard corrupt `restore-review.json` and `operation-controls.json` files with clear errors, validate `mcpPrefix` and backup IDs, return structured HTTP errors for missing or conflicting backups, ignore OS metadata files (`.DS_Store`, `Thumbs.db`, `desktop.ini`) in draft checks, and decode multi-byte UTF-8 chunks safely in `diagnostics-cli.mjs`.
+- Fix plugin UI issues where refreshing could drop unsaved draft Bots, retrying did not clear stale local errors, reverting a plan edit missed the single-Bot trial toggle, and duplicate Chinese localization entries mapped `Completed` inconsistently.
+
+### Maintenance & Dependencies
+
+- Modularize the bridge engine and page-service routes and expand automated unit, engine-lifecycle, and page-service tests (`npm test` runs 61 tests).
+
+[Release notes](./RELEASE-NOTES.md)
+
 ## [v0.4.11](https://github.com/YE4IM/magpie-ducoro/compare/v0.4.10...v0.4.11) - 2026-11-25
 
 Find which Bots use a resource, compare two Bots, and verify a shared plan on one Bot before rolling it out.
@@ -27,7 +50,7 @@ Find which Bots use a resource, compare two Bots, and verify a shared plan on on
 
 - Use the package version in the plugin page and diagnostics, and check versioned installation examples before packaging.
 
-[Release notes](./RELEASE-NOTES.md)
+[Release notes](./releases/v0.4.11.md)
 
 ## [v0.4.10](https://github.com/YE4IM/magpie-ducoro/compare/v0.4.9...v0.4.10) - 2026-11-17
 

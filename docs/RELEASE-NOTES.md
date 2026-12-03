@@ -1,75 +1,67 @@
-Find which Bots use a resource, compare two Bots, and verify a shared plan on one Bot before rolling it out.
-
-## Added
-
-- Find which Bots receive a skill or library connector, where the assignment comes from, and its latest read-back result.
-- Compare two Bots across model routes, resource assignments, account tool permissions, and verification, with links to the corresponding settings.
-- Try a shared plan with one Bot. The trial persists across automated syncs and host restarts. Verify it before rolling it out or restoring the previous plan.
+Harden sync persistence, timeout handling, read-back verification, and plugin UI responsiveness while speeding up connector and skill syncs.
 
 ## Changed
 
-- Show why a resource will be removed when assignments, switches, library entries, or export files change. Flag first-time gateway connection creation in the preview.
-- Poll the task center less frequently while idle and refresh immediately when returning to the page or retrying sync.
+- Run MCP connector probes, revocations, updates, skill bundle scans, and artifact staging with bounded concurrency, and reuse a single skill scan across preview, sync, and read-back verification instead of hashing the same files repeatedly.
+- Keep the plugin page responsive during inspection and editing by skipping unnecessary catalog loads on single-Bot inspections, extending healthy capability-catalog caching, debouncing text inputs, and avoiding redundant UI state cloning.
+- Persist local state, drafts, and backup metadata through atomic file writes, serialize backup restore and delete operations, and throttle background record cleanup while skipping unnecessary byte scans.
 
 ## Fixed
 
-- Accept null resource lists in Magpie exports and preserve managed connector records when the MCP export is unreadable.
-- Keep instruction previews, writes, and read-back verification consistent when Ducoro normalizes blank lines around a managed instruction block.
-- Check the configured gateway route during read-back and verify skill contents and file modes from a single scan.
+- Enforce per-caller timeouts in shared read requests, recover cleanly from interrupted gateway or account commands, and abort in-flight page-service verification runs when the host closes.
+- Fix sync and verification edge cases: explicitly clear non-empty account connector deny lists, keep model connection specs stable across previews, handle `defaultModel: null` and disconnected gateways during read-back, detect symlink and permission changes in watch fallback, clean up managed profiles and files for deleted Bots, and preserve deleted-Bot ordering in previews.
+- Guard corrupt `restore-review.json` and `operation-controls.json` files with clear errors, validate `mcpPrefix` and backup IDs, return structured HTTP errors for missing or conflicting backups, ignore OS metadata files (`.DS_Store`, `Thumbs.db`, `desktop.ini`) in draft checks, and decode multi-byte UTF-8 chunks safely in `diagnostics-cli.mjs`.
+- Fix plugin UI issues where refreshing could drop unsaved draft Bots, retrying did not clear stale local errors, reverting a plan edit missed the single-Bot trial toggle, and duplicate Chinese localization entries mapped `Completed` inconsistently.
 
 ## Maintenance & Dependencies
 
-- Use the package version in the plugin page and diagnostics, and check versioned installation examples before packaging.
+- Modularize the bridge engine and page-service routes and expand automated unit, engine-lifecycle, and page-service tests (`npm test` runs 61 tests).
 
 ## Installation & Upgrade
 
 Stop the current plugin host before upgrading. Enter the reference below in **Plugins → Add a plugin**, then open **Ducoro** in the Magpie sidebar. You can also extract this release’s source archive and register the folder by absolute path.
 
 ```text
-github:YE4IM/magpie-ducoro#v0.4.11
+github:YE4IM/magpie-ducoro#v0.4.12
 ```
 
-Plugin registration, upgrade, and end-to-end sync were unverified during this documentation update.
+Plugin registration, upgrade, and end-to-end sync were not run in this release environment.
 
 ## Full Changelog
 
-- [Full Changelog](https://github.com/YE4IM/magpie-ducoro/compare/v0.4.10...v0.4.11)
+- [Full Changelog](https://github.com/YE4IM/magpie-ducoro/compare/v0.4.11...v0.4.12)
 
 ---
 
-可按资源反查使用它的 Bot、对比两个 Bot，并在推广共享方案前先用一个 Bot 核验效果。
-
-## 新增功能
-
-- 从技能或资源库连接器反查接收它的 Bot，并查看分配来源和最近一次读回核验结果。
-- 对比两个 Bot 的模型路由、资源分配、账户工具权限和核验结果，并从差异项打开对应设置。
-- 让一个 Bot 试用共享方案。试用状态会跨自动同步和宿主重启保留，可核验后推广或恢复原方案。
+加固同步持久化、超时处理、读回核验与插件界面响应，同时提升连接器和技能同步效率。
 
 ## 行为变更
 
-- 分配、开关、资源库条目或导出文件变化时，预览会说明资源撤销原因，并标出首次创建网关连接的操作。
-- 任务中心在空闲时逐步降低轮询频率，切回页面或重试同步时立即刷新。
+- 以受限并发执行 MCP 连接器探测、撤销、更新、技能包扫描和产物暂存，并在预览、同步与读回核验间复用单次技能扫描结果，避免重复计算相同文件哈希。
+- 改善插件页面在查看和编辑时的响应速度：单 Bot 检查跳过非必要目录加载、延长健康模型能力目录缓存、为文本输入增加防抖，并减少冗余的界面状态深拷贝。
+- 通过原子写入保存本地状态、草稿和备份元数据，串行化备份恢复与删除操作，并节流后台本地记录清理且跳过不必要的字节统计扫描。
 
 ## 问题修复
 
-- 兼容 Magpie 导出中以 null 表示的空资源列表，并在 MCP 导出不可读时保留托管连接器记录。
-- Ducoro 规范化托管指令区块外侧空行时，保持指令预览、写入和读回核验一致。
-- 读回时核对配置的网关路由，并通过一次扫描核验技能内容和文件权限。
+- 在共享读取请求中为每个调用方独立执行超时控制，在网关或账户命令中断后正确恢复，并在宿主关闭时中止进行中的页面服务核验任务。
+- 修复同步与核验边界问题：清空非空账户连接器拒绝列表时显式传参、预览间保持模型连接规格稳定、读回时正确处理 `defaultModel: null` 和网关未连接状态、轮询回退可检测符号链接与权限变化、删除 Bot 时清理其托管配置与文件，以及在预览中保持已删除 Bot 的排序。
+- 为损坏的 `restore-review.json` 和 `operation-controls.json` 增加明确错误防护，校验 `mcpPrefix` 与备份 ID，对缺失或冲突备份返回结构化 HTTP 错误，在草稿检查中忽略系统元数据文件（`.DS_Store`、`Thumbs.db`、`desktop.ini`），并在 `diagnostics-cli.mjs` 中安全解码多字节 UTF-8 分片。
+- 修复插件界面问题：刷新不再丢弃未保存的草稿 Bot、重试时清除过期的本地错误提示、撤销方案编辑时同步还原单 Bot 试用开关，并移除重复的中文本地化键使 `Completed` 映射一致。
 
 ## 维护与依赖更新
 
-- 插件页面和诊断统一读取包版本，打包前检查安装示例中的版本号。
+- 拆分桥接引擎与页面服务路由模块，并扩充单元测试、引擎生命周期测试与页面服务测试（`npm test` 共 61 项测试）。
 
 ## 安装与升级
 
 升级前停止当前插件宿主。在 Magpie 的「插件 → 添加插件」输入下列引用，然后打开侧边栏的「Ducoro」。也可下载本页的源码归档，解压后登记目录的绝对路径。
 
 ```text
-github:YE4IM/magpie-ducoro#v0.4.11
+github:YE4IM/magpie-ducoro#v0.4.12
 ```
 
-本次文档整理期间未运行插件注册、升级和端到端同步。
+本次发布环境未运行插件注册、升级和端到端同步。
 
 ## 完整变更日志
 
-- [完整变更日志](https://github.com/YE4IM/magpie-ducoro/compare/v0.4.10...v0.4.11)
+- [完整变更日志](https://github.com/YE4IM/magpie-ducoro/compare/v0.4.11...v0.4.12)
