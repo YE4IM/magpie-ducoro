@@ -1,67 +1,71 @@
-Harden sync persistence, timeout handling, read-back verification, and plugin UI responsiveness while speeding up connector and skill syncs.
+Harden sync status reporting, backup and option validation, secret redaction, page-service lifecycle, and plugin UI responsiveness while expanding regression coverage.
 
 ## Changed
 
-- Run MCP connector probes, revocations, updates, skill bundle scans, and artifact staging with bounded concurrency, and reuse a single skill scan across preview, sync, and read-back verification instead of hashing the same files repeatedly.
-- Keep the plugin page responsive during inspection and editing by skipping unnecessary catalog loads on single-Bot inspections, extending healthy capability-catalog caching, debouncing text inputs, and avoiding redundant UI state cloning.
-- Persist local state, drafts, and backup metadata through atomic file writes, serialize backup restore and delete operations, and throttle background record cleanup while skipping unnecessary byte scans.
+- Report `mcp`, `skills`, `connection`, and `models` as `pending` whenever operations are paused, blocked, conflicted, or incomplete, preserve retry schedules and full skill scans across scoped or superseded rounds, and parallelize skill pruning, bundle scanning, and preview fingerprinting.
+- Enforce strict option allowlists and prototype-key checks, reject symlinked backups and skill artifacts, write page tokens and sync-lock owners atomically, and broaden secret redaction to `--api-key`, `--token`, `--key`, `--secret`, `--password`, `--flag=value`, and `--header` values.
+- Apply HTTP header and request timeouts in the page service, enforce pending `restore-review.json` pauses on `api/operations` and `api/retry-failed`, require revision checks for snapshot rollbacks, validate backup IDs and checksums, prune older non-retained backups on import, and keep read-only backup exports outside the write lock.
+- Reuse fresh inventory snapshots for previews and comparisons, poll live progress only while the progress panel is open with error backoff, display single-Bot `skillsScope` assignments in the plugin UI, improve keyboard focus preservation and High Contrast toggle styling, and support `--lang=<value>` in `diagnostics-cli.mjs`.
 
 ## Fixed
 
-- Enforce per-caller timeouts in shared read requests, recover cleanly from interrupted gateway or account commands, and abort in-flight page-service verification runs when the host closes.
-- Fix sync and verification edge cases: explicitly clear non-empty account connector deny lists, keep model connection specs stable across previews, handle `defaultModel: null` and disconnected gateways during read-back, detect symlink and permission changes in watch fallback, clean up managed profiles and files for deleted Bots, and preserve deleted-Bot ordering in previews.
-- Guard corrupt `restore-review.json` and `operation-controls.json` files with clear errors, validate `mcpPrefix` and backup IDs, return structured HTTP errors for missing or conflicting backups, ignore OS metadata files (`.DS_Store`, `Thumbs.db`, `desktop.ini`) in draft checks, and decode multi-byte UTF-8 chunks safely in `diagnostics-cli.mjs`.
-- Fix plugin UI issues where refreshing could drop unsaved draft Bots, retrying did not clear stale local errors, reverting a plan edit missed the single-Bot trial toggle, and duplicate Chinese localization entries mapped `Completed` inconsistently.
+- Sync per-Bot `botModels` overrides even when no global default model is set, pass empty `--model` and `--models` flags when clearing connection models, handle missing or `null` manual capability references without throwing, clear stale `modelMigration` records on disconnect or disabled model sync, and compare nested `modelPreference` objects canonically.
+- Honor `syncLibraryMcp: false` consistently, clean up unreferenced MCP credentials on revocation or Bot deletion, recover timed-out skill imports with unknown outcomes, avoid writing skill artifacts during `dryRun`, fix subagent recovery CLI invocation (`agent subagents`), prevent `keepExternal` account connector loops, and reject instruction text containing managed block markers.
+- Restart in-flight verification when a newer sync finishes, clear cached verification after state backup restores, fix missing `route.models` and `ENOENT` subagent readback checks, ignore `.git` and `node_modules` with nanosecond mtime tracking in watch fallback, wait for in-flight listen/fallback work on stop, and fix Windows `rename` retries, hidden child processes, local-home normalization, and backup folder opening.
+- Allow deleting corrupt state backups while preserving retention guards, clean stale `.journal.before-restore` files on restore, keep manual retries intact while operations are paused or unselected, sanitize `api/model-catalog` errors, and return `400` on malformed URLs and `409` on corrupt `restore-review.json`.
+- Prevent non-configuration controls from marking settings dirty or overwriting drafts, isolate global busy states from independent actions and confirmation dialogs, cancel superseded Bot inspector and verification requests cleanly, recover from transient initial draft read failures, and update Bot model source labels and localized error messages accurately.
 
 ## Maintenance & Dependencies
 
-- Modularize the bridge engine and page-service routes and expand automated unit, engine-lifecycle, and page-service tests (`npm test` runs 61 tests).
+- Expand automated regression, lifecycle, i18n, and page-service test coverage (`npm test` runs 88 tests).
 
 ## Installation & Upgrade
 
 Stop the current plugin host before upgrading. Enter the reference below in **Plugins → Add a plugin**, then open **Ducoro** in the Magpie sidebar. You can also extract this release’s source archive and register the folder by absolute path.
 
 ```text
-github:YE4IM/magpie-ducoro#v0.4.12
+github:YE4IM/magpie-ducoro#v0.4.13
 ```
 
 Plugin registration, upgrade, and end-to-end sync were not run in this release environment.
 
 ## Full Changelog
 
-- [Full Changelog](https://github.com/YE4IM/magpie-ducoro/compare/v0.4.11...v0.4.12)
+- [Full Changelog](https://github.com/YE4IM/magpie-ducoro/compare/v0.4.12...v0.4.13)
 
 ---
 
-加固同步持久化、超时处理、读回核验与插件界面响应，同时提升连接器和技能同步效率。
+加强同步状态上报、备份与选项校验、密钥脱敏、页面服务生命周期和插件界面响应，同时扩充回归测试覆盖。
 
 ## 行为变更
 
-- 以受限并发执行 MCP 连接器探测、撤销、更新、技能包扫描和产物暂存，并在预览、同步与读回核验间复用单次技能扫描结果，避免重复计算相同文件哈希。
-- 改善插件页面在查看和编辑时的响应速度：单 Bot 检查跳过非必要目录加载、延长健康模型能力目录缓存、为文本输入增加防抖，并减少冗余的界面状态深拷贝。
-- 通过原子写入保存本地状态、草稿和备份元数据，串行化备份恢复与删除操作，并节流后台本地记录清理且跳过不必要的字节统计扫描。
+- 当同步操作处于暂停、阻塞、冲突或未完成状态时，将 `mcp`、`skills`、`connection` 与 `models` 如实标记为 `pending`；跨局部或被取代的轮次保留重试计划与完整技能扫描，并并行执行技能清理、技能包扫描与预览指纹计算。
+- 严格校验选项白名单与原型键，拒绝符号链接形式的备份和技能产物，以原子写入保存页面令牌与同步锁所有者信息，并将日志和命令的密钥脱敏扩展到 `--api-key`、`--token`、`--key`、`--secret`、`--password`、`--flag=value` 及 `--header` 参数值。
+- 为页面服务增加 HTTP 请求头与请求超时控制，在存在待确认 `restore-review.json` 时同步拦截 `api/operations` 与 `api/retry-failed`，要求快照回滚提供修订号校验，校验备份 ID 与校验和，导入备份时清理旧的非保留条目，并将只读备份导出移出写锁。
+- 在预览与对比中复用新鲜的清单快照，仅在展开进度面板时轮询实时进度并支持失败退避，在插件界面展示单 Bot `skillsScope` 分配状态，改善焦点保持与高对比度开关样式，并支持 `diagnostics-cli.mjs` 的 `--lang=<value>` 语法。
 
 ## 问题修复
 
-- 在共享读取请求中为每个调用方独立执行超时控制，在网关或账户命令中断后正确恢复，并在宿主关闭时中止进行中的页面服务核验任务。
-- 修复同步与核验边界问题：清空非空账户连接器拒绝列表时显式传参、预览间保持模型连接规格稳定、读回时正确处理 `defaultModel: null` 和网关未连接状态、轮询回退可检测符号链接与权限变化、删除 Bot 时清理其托管配置与文件，以及在预览中保持已删除 Bot 的排序。
-- 为损坏的 `restore-review.json` 和 `operation-controls.json` 增加明确错误防护，校验 `mcpPrefix` 与备份 ID，对缺失或冲突备份返回结构化 HTTP 错误，在草稿检查中忽略系统元数据文件（`.DS_Store`、`Thumbs.db`、`desktop.ini`），并在 `diagnostics-cli.mjs` 中安全解码多字节 UTF-8 分片。
-- 修复插件界面问题：刷新不再丢弃未保存的草稿 Bot、重试时清除过期的本地错误提示、撤销方案编辑时同步还原单 Bot 试用开关，并移除重复的中文本地化键使 `Completed` 映射一致。
+- 在未设置全局默认模型时仍正常同步按 Bot 覆盖的 `botModels`，清空连接模型时显式传递空的 `--model` 与 `--models` 参数，处理缺失或为 `null` 的手动能力引用而不再抛错，在断开连接或关闭模型同步时清理过期的 `modelMigration` 记录，并以规范序列化比对嵌套 `modelPreference` 对象。
+- 一致遵循 `syncLibraryMcp: false`，在撤销连接器或删除 Bot 时清理不再被引用的 MCP 凭证，在技能导入超时且结果未知时自动核对恢复，避免 `dryRun` 写入技能产物，修正子代理恢复命令（`agent subagents`），修复账户连接器 `keepExternal` 循环覆写，并拒绝包含托管标记的指令文本。
+- 新一轮同步完成后自动重启进行中的读回核验，恢复状态备份后清除旧核验缓存，修复缺失 `route.models` 与子代理文件 `ENOENT` 的读回误判，在轮询回退中忽略 `.git` 和 `node_modules` 并使用纳秒时间戳，停止时等待进行中的监听与回退任务结束，并修复 Windows 下的 `rename` 重试、子进程隐藏、本地目录路径规范化及打开备份目录问题。
+- 允许删除损坏的状态备份同时保留受保护条目校验，恢复备份时清理过期的 `.journal.before-restore` 文件，避免暂停或未选中的操作丢失手动重试记录，脱敏 `api/model-catalog` 错误信息，并对畸形 URL 返回 `400`、对损坏的 `restore-review.json` 返回 `409`。
+- 防止搜索栏与查看类控件误将设置标为未保存或触发草稿写入，将全局忙碌态与独立按钮及确认对话框隔离，正确中止被新请求取代的 Bot 检查与核验任务，在初始草稿读取瞬态失败后支持写入恢复，并准确刷新 Bot 模型来源提示与本地化错误文案。
 
 ## 维护与依赖更新
 
-- 拆分桥接引擎与页面服务路由模块，并扩充单元测试、引擎生命周期测试与页面服务测试（`npm test` 共 61 项测试）。
+- 扩充回归、引擎生命周期、本地化与页面服务自动化测试覆盖（`npm test` 共 88 项测试）。
 
 ## 安装与升级
 
 升级前停止当前插件宿主。在 Magpie 的「插件 → 添加插件」输入下列引用，然后打开侧边栏的「Ducoro」。也可下载本页的源码归档，解压后登记目录的绝对路径。
 
 ```text
-github:YE4IM/magpie-ducoro#v0.4.12
+github:YE4IM/magpie-ducoro#v0.4.13
 ```
 
 本次发布环境未运行插件注册、升级和端到端同步。
 
 ## 完整变更日志
 
-- [完整变更日志](https://github.com/YE4IM/magpie-ducoro/compare/v0.4.11...v0.4.12)
+- [完整变更日志](https://github.com/YE4IM/magpie-ducoro/compare/v0.4.12...v0.4.13)

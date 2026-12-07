@@ -2,6 +2,31 @@
 
 [**English**](./CHANGELOG.md) | [中文](./CHANGELOG-zh-CN.md)
 
+## [v0.4.13](https://github.com/YE4IM/magpie-ducoro/compare/v0.4.12...v0.4.13) - 2026-12-07
+
+Harden sync status reporting, backup and option validation, secret redaction, page-service lifecycle, and plugin UI responsiveness while expanding regression coverage.
+
+### Changed
+
+- Report `mcp`, `skills`, `connection`, and `models` as `pending` whenever operations are paused, blocked, conflicted, or incomplete, preserve retry schedules and full skill scans across scoped or superseded rounds, and parallelize skill pruning, bundle scanning, and preview fingerprinting.
+- Enforce strict option allowlists and prototype-key checks, reject symlinked backups and skill artifacts, write page tokens and sync-lock owners atomically, and broaden secret redaction to `--api-key`, `--token`, `--key`, `--secret`, `--password`, `--flag=value`, and `--header` values.
+- Apply HTTP header and request timeouts in the page service, enforce pending `restore-review.json` pauses on `api/operations` and `api/retry-failed`, require revision checks for snapshot rollbacks, validate backup IDs and checksums, prune older non-retained backups on import, and keep read-only backup exports outside the write lock.
+- Reuse fresh inventory snapshots for previews and comparisons, poll live progress only while the progress panel is open with error backoff, display single-Bot `skillsScope` assignments in the plugin UI, improve keyboard focus preservation and High Contrast toggle styling, and support `--lang=<value>` in `diagnostics-cli.mjs`.
+
+### Fixed
+
+- Sync per-Bot `botModels` overrides even when no global default model is set, pass empty `--model` and `--models` flags when clearing connection models, handle missing or `null` manual capability references without throwing, clear stale `modelMigration` records on disconnect or disabled model sync, and compare nested `modelPreference` objects canonically.
+- Honor `syncLibraryMcp: false` consistently, clean up unreferenced MCP credentials on revocation or Bot deletion, recover timed-out skill imports with unknown outcomes, avoid writing skill artifacts during `dryRun`, fix subagent recovery CLI invocation (`agent subagents`), prevent `keepExternal` account connector loops, and reject instruction text containing managed block markers.
+- Restart in-flight verification when a newer sync finishes, clear cached verification after state backup restores, fix missing `route.models` and `ENOENT` subagent readback checks, ignore `.git` and `node_modules` with nanosecond mtime tracking in watch fallback, wait for in-flight listen/fallback work on stop, and fix Windows `rename` retries, hidden child processes, local-home normalization, and backup folder opening.
+- Allow deleting corrupt state backups while preserving retention guards, clean stale `.journal.before-restore` files on restore, keep manual retries intact while operations are paused or unselected, sanitize `api/model-catalog` errors, and return `400` on malformed URLs and `409` on corrupt `restore-review.json`.
+- Prevent non-configuration controls from marking settings dirty or overwriting drafts, isolate global busy states from independent actions and confirmation dialogs, cancel superseded Bot inspector and verification requests cleanly, recover from transient initial draft read failures, and update Bot model source labels and localized error messages accurately.
+
+### Maintenance & Dependencies
+
+- Expand automated regression, lifecycle, i18n, and page-service test coverage (`npm test` runs 88 tests).
+
+[Release notes](./RELEASE-NOTES.md)
+
 ## [v0.4.12](https://github.com/YE4IM/magpie-ducoro/compare/v0.4.11...v0.4.12) - 2026-12-03
 
 Harden sync persistence, timeout handling, read-back verification, and plugin UI responsiveness while speeding up connector and skill syncs.
@@ -23,7 +48,7 @@ Harden sync persistence, timeout handling, read-back verification, and plugin UI
 
 - Modularize the bridge engine and page-service routes and expand automated unit, engine-lifecycle, and page-service tests (`npm test` runs 61 tests).
 
-[Release notes](./RELEASE-NOTES.md)
+[Release notes](./releases/v0.4.12.md)
 
 ## [v0.4.11](https://github.com/YE4IM/magpie-ducoro/compare/v0.4.10...v0.4.11) - 2026-11-25
 
