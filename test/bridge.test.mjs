@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import net from 'node:net';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { _internal } from '../bridge.mjs';
@@ -10,8 +11,11 @@ import { DEFAULTS } from '../lib/defaults.mjs';
 import { buildSyncPreview } from '../lib/sync-preview.mjs';
 import { verifyConfiguration } from '../lib/verification.mjs';
 import { inspectBots } from '../lib/bot-inspection.mjs';
-import { readManagedState, createStateBackup, restoreStateBackup } from '../lib/state-store.mjs';
-import { buildDiagnostics, sanitizeDiagnostics } from '../lib/diagnostics.mjs';
+import { readManagedState, saveManagedState, createStateBackup, restoreStateBackup } from '../lib/state-store.mjs';
+import { buildDiagnostics, createDiagnostics, sanitizeDiagnostics } from '../lib/diagnostics.mjs';
+import { createMcpSync } from '../lib/bridge-mcp.mjs';
+import { createBridgeLogger } from '../lib/bridge-logger.mjs';
+import { stableRevision } from '../lib/utils.mjs';
 import { pluginVersion } from '../lib/version.mjs';
 import { resolve, source } from '../lib/plan-rules.mjs';
 import { createTotalSync, instructionBlock, instructionsMatch, mergeInstructions } from '../lib/total.mjs';
@@ -48,14 +52,20 @@ function fakeCli() {
     if (args[1] === 'get') return respond(state.route);
     if (args[1] === 'list') return respond(state.route ? [state.route] : []);
     if (args[1] === 'catalog') return respond([]);
+    if (args[1] === 'rm') {
+      state.route = null;
+      save();
+      return respond({});
+    }
     if (args[1] === 'add-apikey' || args[1] === 'update-apikey') {
       if (args[1] === 'add-apikey' && args.includes('--capability-refs')) throw Error('Unexpected empty capability references on creation');
       if (readFileSync(0, 'utf8').trim() !== 'test-secret') throw Error('Missing stdin');
+      const models = args.includes('--models') ? option('--models').split(',').filter(Boolean) : [];
       state.route = {
         slug: args[1] === 'add-apikey' ? option('--slug') : args[2],
         baseUrl: option('--base-url'),
         defaultModel: args.includes('--model') ? option('--model') : '',
-        models: args.includes('--models') ? option('--models').split(',').filter(Boolean) : [],
+        models: state.duplicateRouteModels && models.length ? [models[0], ...models] : models,
       };
       save();
       return respond(state.route);
@@ -64,7 +74,32 @@ function fakeCli() {
   if (args.join(' ') === 'agent list') return respond(state.bots);
   if (args[0] === 'info') return respond({});
   if (args[0] === 'credentials' && args[1] === 'put') return respond({ ok: true });
-  if (args[0] === 'mcp' && args[1] === 'catalog') return respond([]);
+  if (args[0] === 'mcp' && args[1] === 'catalog') {
+    const slug = args[3];
+    const entry = slug ? state.accountCatalog?.[slug] : null;
+    if (args[2] === 'status' && entry) return respond({ status: entry.status });
+    if (args[2] === 'tools' && entry) return respond({ tools: entry.tools ?? [] });
+    return respond([]);
+  }
+  if (args[0] === 'agent' && args[1] === 'connector') {
+    const action = args[2];
+    const botId = args[3];
+    const slug = args[4];
+    const policies = (state.accountConnectors ??= {})[botId] ??= {};
+    if (action === 'list') return respond(Object.values(policies));
+    if (action === 'add' || action === 'update') {
+      const allow = args.includes('--allow') ? option('--allow').split(',').filter(Boolean) : [];
+      const deny = args.includes('--deny') ? option('--deny').split(',').filter(Boolean) : [];
+      policies[slug] = { slug, allow, deny };
+      save();
+      return respond(policies[slug]);
+    }
+    if (action === 'rm') {
+      delete policies[slug];
+      save();
+      return respond({});
+    }
+  }
   const scoped = args[0] === 'agent' && args[1] === 'mcp';
   if (args[0] === 'mcp' || scoped) {
     const action = args[scoped ? 2 : 1];
@@ -459,4 +494,279 @@ test('regression: deferred account operation retries scope to mcp without markin
   const report = engine.getReport();
   assert.equal(report.issues.some(i => i.code === 'sync-failed'), false);
   assert.equal(report.issues.some(i => i.code === 'account-connectors'), true);
+});
+
+function freePort() {
+  return new Promise((resolvePort, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address();
+      server.close(err => (err ? reject(err) : resolvePort(port)));
+    });
+  });
+}
+
+test('H1: staged MCP probes are isolated from previous slow drain and isCurrentMcpRound spans partial rounds', async () => {
+  const diagnostics = createDiagnostics({ options: { ...fixtureOptions, syncMcp: true } });
+  const state = { v: 2, connection: null, mcp: {}, skills: {} };
+  const retries = [];
+  const probesCalled = [];
+  const deferred = () => {
+    let resolveFn;
+    const promise = new Promise(r => { resolveFn = r; });
+    return { promise, resolve: resolveFn };
+  };
+  const alpha1 = deferred();
+  const gamma = deferred();
+  let betaShouldFail = true;
+
+  const mcp = createMcpSync({
+    opts: { ...fixtureOptions, syncMcp: true },
+    dryRun: false,
+    run: async (args) => {
+      const action = args[1];
+      const slug = args[2];
+      if (action === 'list') return { ok: true, json: { servers: [] } };
+      if (action === 'add' || action === 'rm') return { ok: true, json: {} };
+      if (action === 'probe') {
+        probesCalled.push(slug);
+        if (slug === 'magpie-alpha-1') return alpha1.promise;
+        if (slug === 'magpie-gamma') return gamma.promise;
+        if (slug === 'magpie-beta') {
+          return betaShouldFail
+            ? { ok: false, code: 1, stderr: 'beta probe failed' }
+            : { ok: true, json: { tools: [] } };
+        }
+        return { ok: true, json: { tools: [] } };
+      }
+      throw Error('Unexpected command: ' + args.join(' '));
+    },
+    getState: () => state,
+    saveState: async () => {},
+    operations: { begin: async () => 'op', finish: async () => {} },
+    diagnostics,
+    requestRetry: reason => retries.push(reason),
+    log: () => {},
+    warnOnce: () => {},
+    errMsg: r => r.stderr || 'error',
+    isNotFound: () => false,
+    isSuperseded: () => false,
+    reconcileCreations: async () => {},
+  });
+
+  const desiredFor = slugs => ({
+    mcp: new Map([[
+      'global',
+      new Map(slugs.map(slug => [slug, {
+        slug: `magpie-${slug}`,
+        definition: { slug: `magpie-${slug}`, name: slug, transport: 'http', url },
+      }])),
+    ]]),
+  });
+
+  // Round 1: 5 probes so workers remain active and pull pending alpha-5 after alpha-1 settles.
+  diagnostics.begin('startup');
+  await mcp.syncMcp({
+    resourcePlan: { mcpScopes: ['global'] },
+    desiredPlan: desiredFor(['alpha-1', 'alpha-2', 'alpha-3', 'alpha-4', 'alpha-5']),
+  });
+  await diagnostics.complete({ state });
+  const drain1 = mcp.drainMcpProbes();
+  assert.equal(probesCalled.includes('magpie-alpha-1'), true);
+
+  // Round 2 stages beta probe BEFORE Round 2's diagnostics.complete().
+  // Round 1's slow drain worker must NOT pull staged beta.
+  diagnostics.begin('file-change', new Set(['mcp']));
+  mcp.invalidateListCache();
+  await mcp.syncMcp({
+    resourcePlan: { mcpScopes: ['global'] },
+    desiredPlan: desiredFor(['alpha-1', 'alpha-2', 'alpha-3', 'alpha-4', 'alpha-5', 'beta']),
+  });
+  assert.equal(probesCalled.includes('magpie-beta'), false);
+
+  alpha1.resolve({ ok: true, json: { tools: [] } });
+  await drain1;
+  assert.equal(probesCalled.includes('magpie-alpha-5'), true);
+  assert.equal(probesCalled.includes('magpie-beta'), false);
+
+  await diagnostics.complete({ state });
+  assert.equal(diagnostics.read().features.mcp.probeStatus, undefined);
+  await mcp.drainMcpProbes();
+  assert.equal(probesCalled.includes('magpie-beta'), true);
+  assert.equal(diagnostics.read().features.mcp.probeStatus, 'failed');
+  assert.equal(retries.includes('mcp-probe'), true);
+
+  // Round 3: probe gamma stays in-flight across an unrelated partial 'skills' round.
+  retries.length = 0;
+  diagnostics.begin('file-change', new Set(['mcp']));
+  const r3Token = diagnostics.token();
+  mcp.invalidateListCache();
+  await mcp.syncMcp({
+    resourcePlan: { mcpScopes: ['global'] },
+    desiredPlan: desiredFor(['gamma']),
+  });
+  await diagnostics.complete({ state });
+  const drain3 = mcp.drainMcpProbes();
+  assert.equal(probesCalled.includes('magpie-gamma'), true);
+
+  // Start and complete an unrelated partial round for 'skills'.
+  diagnostics.begin('file-change', new Set(['skills']));
+  await diagnostics.complete({ state });
+  assert.equal(diagnostics.isCurrent(r3Token), false);
+  assert.equal(diagnostics.isCurrentMcpRound(r3Token), true);
+
+  gamma.resolve({ ok: false, code: 1, stderr: 'gamma probe failed' });
+  await drain3;
+  assert.equal(retries.includes('mcp-probe'), true);
+  assert.equal(diagnostics.read().features.mcp.probeStatus, 'failed');
+  assert.equal(diagnostics.read().issues.some(i => i.code === 'mcp-probe'), true);
+});
+
+test('H9: accounts-only partial round preserves carried mcp configured status', async t => {
+  // Diagnostics unit verification: accounts partial round carries mcp configured + probeStatus.
+  const diag = createDiagnostics({ options: { ...fixtureOptions, syncMcp: true } });
+  diag.begin('startup');
+  const r1 = diag.token();
+  diag.stage('mcp', 'configured', { targets: ['global'], count: 1 });
+  await diag.probeResult(r1, true);
+  await diag.complete({ state: { mcp: { 'global:magpie-glossary': { scope: 'global' } }, skills: {} } });
+  assert.equal(diag.read().features.mcp.status, 'configured');
+  assert.equal(diag.read().features.mcp.probeStatus, 'passed');
+
+  diag.begin('retry:account-connectors', new Set(['accounts']));
+  await diag.complete({ state: { mcp: { 'global:magpie-glossary': { scope: 'global' } }, skills: {} } });
+  const afterPartial = diag.read();
+  assert.equal(afterPartial.features.mcp.status, 'configured');
+  assert.equal(afterPartial.features.mcp.probeStatus, 'passed');
+
+  // End-to-end engine verification with page-operation:...:accounts partial round.
+  const f = await fixture(t);
+  const port = await freePort();
+  const cliStatePath = join(f.paths.bridge, '..', 'cli-state.json');
+  const cliState = JSON.parse(await readFile(cliStatePath, 'utf8'));
+  cliState.accountCatalog = { github: { status: 'connected', tools: [{ slug: 'read' }] } };
+  await f.write(cliStatePath, cliState);
+
+  const engine = f.engine({
+    servicePort: port,
+    syncMcp: true,
+    accountConnectors: { 'agt-alpha': { github: { allow: ['read'], deny: [] } } },
+  });
+  t.after(() => engine.stop());
+
+  await engine.start();
+  const waitUntil = async (fn, msg) => {
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline) {
+      if (await fn()) return;
+      await new Promise(r => setTimeout(r, 25));
+    }
+    assert.fail(msg);
+  };
+  await waitUntil(
+    () => engine.getReport().features.mcp.status === 'configured' &&
+      engine.getReport().features.mcp.probeStatus === 'passed',
+    'initial mcp configured + probe passed',
+  );
+
+  const cmdsBefore = (await f.commands()).length;
+  const opId = stableRevision(['accounts', 'agt-alpha', 'github']);
+  engine.trigger(`page-operation:${opId}:accounts`, 0);
+  await waitUntil(async () => {
+    const cmds = (await f.commands()).slice(cmdsBefore);
+    return cmds.some(args => args[0] === 'agent' && args[1] === 'connector' && args[2] === 'list') &&
+      !engine.getReport().syncing;
+  }, 'accounts-only partial round finished');
+
+  const roundCmds = (await f.commands()).slice(cmdsBefore);
+  assert.equal(roundCmds.some(args => args[0] === 'mcp' && args[1] === 'list'), false);
+  const report = engine.getReport();
+  assert.equal(report.features.mcp.status, 'configured');
+  assert.equal(report.features.mcp.probeStatus, 'passed');
+});
+
+test('M8 & H14: sameSet ignores duplicate model IDs and removeConnection clears state.modelMigration', async t => {
+  const f = await fixture(t);
+  const cliStatePath = join(f.paths.bridge, '..', 'cli-state.json');
+  const cliState = JSON.parse(await readFile(cliStatePath, 'utf8'));
+  cliState.duplicateRouteModels = true;
+  await f.write(cliStatePath, cliState);
+
+  await f.write(f.paths.bridge, {
+    gateway: { url, key: 'test-secret' },
+    model: 'baseline',
+    models: ['baseline', 'candidate'],
+  });
+  const options = { ...fixtureOptions, syncMcp: false, syncConnection: true, officialProviders: [], onDisconnect: 'remove' };
+  const engine = f.engine(options);
+
+  await engine.syncAll();
+  const afterFirst = await f.commands();
+  assert.equal(afterFirst.filter(args => args[1] === 'add-apikey').length, 1);
+  assert.equal(afterFirst.filter(args => args[1] === 'update-apikey').length, 0);
+
+  // Second round with duplicate models returned by `connections get` must NOT trigger update-apikey.
+  const countBeforeSecond = afterFirst.length;
+  await engine.syncAll('interval');
+  const secondCmds = (await f.commands()).slice(countBeforeSecond);
+  assert.equal(secondCmds.some(args => args[1] === 'update-apikey' || args[1] === 'add-apikey'), false);
+
+  // Seed state.modelMigration and disconnect with onDisconnect='remove' -> removeConnection clears modelMigration.
+  const persisted = await f.snapshot();
+  persisted.modelMigration = { slug: options.connectionSlug, target: 'candidate', from: ['baseline'] };
+  await saveManagedState(f.stateFile, persisted);
+  await f.write(f.paths.bridge, {});
+
+  await engine.syncAll();
+  const afterDisconnect = await f.snapshot();
+  assert.equal(afterDisconnect.connection, null);
+  assert.equal(Object.hasOwn(afterDisconnect, 'modelMigration'), false);
+  assert.equal(engine.getReport().features.models.issues.some(i => i.code === 'bot-model-sync'), false);
+});
+
+test('M6 & M13: bridge-logger lazily compiles secret regex, safely handles null-prototype objects, and preserves URL trailing delimiters', t => {
+  const diagnostics = createDiagnostics();
+  const logger = createBridgeLogger({ diagnostics });
+
+  // M6: Spy on RegExp constructor to verify lazy compilation + caching.
+  const RealRegExp = globalThis.RegExp;
+  let compileCount = 0;
+  globalThis.RegExp = function (...args) {
+    compileCount++;
+    return new RealRegExp(...args);
+  };
+  globalThis.RegExp.prototype = RealRegExp.prototype;
+  t.after(() => { globalThis.RegExp = RealRegExp; });
+
+  logger.rememberSecret('alpha-secret-token');
+  logger.rememberSecret('beta-secret-token');
+  assert.equal(compileCount, 0);
+
+  assert.equal(logger.redact('using alpha-secret-token and beta-secret-token'), 'using [redacted] and [redacted]');
+  assert.equal(compileCount, 1);
+
+  assert.equal(logger.redact('repeat alpha-secret-token'), 'repeat [redacted]');
+  assert.equal(compileCount, 1);
+
+  logger.rememberSecret('gamma-secret-token');
+  assert.equal(compileCount, 1);
+  assert.equal(logger.redact('gamma-secret-token'), '[redacted]');
+  assert.equal(compileCount, 2);
+
+  // Object.create(null) safety (including circular null-prototype object).
+  const nullProto = Object.assign(Object.create(null), { token: 'alpha-secret-token' });
+  assert.equal(logger.redact(nullProto), '{"token":"[redacted]"}');
+  const circular = Object.create(null);
+  circular.self = circular;
+  assert.equal(logger.redact(circular), '[object]');
+  assert.doesNotThrow(() => logger.rememberSecret(Object.create(null)));
+
+  // M13: URL trailing delimiters and IPv6 bracketed hosts.
+  assert.equal(
+    logger.redact('see (https://user:pass@example.com/cb?token=xyz#sec) and [https://example.com/a?k=v]'),
+    'see (https://redacted:redacted@example.com/cb?token=redacted#redacted) and [https://example.com/a?k=redacted]',
+  );
+  assert.equal(logger.redact('ipv6 https://[::1] ok'), 'ipv6 https://[::1]/ ok');
+  assert.equal(logger.redact('bad (http://invalid:notaport)'), 'bad ([redacted-url])');
 });

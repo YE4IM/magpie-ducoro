@@ -1087,17 +1087,38 @@
     "此资源已不在当前有效分配中。": "This resource is no longer part of the effective assignment.",
     "试用 Bot 已不在 Ducoro 列表中，请返回并重新选择。": "Ducoro no longer lists the trial Bot. Go back and select another Bot.",
     "缺少确认已撤销所需的 Ducoro 资源列表或原资源标识。": "Verifying removal requires the Ducoro resource list and the original resource identifier.",
+    "操作控制参数无效": "Invalid operation control",
+    "操作状态已变化，请刷新列表": "Operation changed; refresh the list",
+    "草稿已在其他页面修改；请恢复最新草稿或重新读取后再编辑。": "Draft changed in another page; restore or reload before editing.",
+    "方案编辑器快照无效": "Invalid plan editor snapshot",
+    "方案编辑器模式无效": "Invalid plan editor modes",
+    "方案编辑器模型模式无效": "Invalid plan editor model mode",
+    "来源模型当前不可用": "Source model is unavailable",
+    "来源资源当前不可用": "Source resources are unavailable",
+    "请先取消保留标记，再删除此备份": "Unmark retention before deleting this backup",
+    "请先取消保留标记，再删除此备份。": "Unmark retention before deleting this backup.",
+    "全局范围当前不在同步目标中，原分配将撤销。": "The global scope is outside the current sync targets. Its previous assignment will be removed.",
+    "Bot 已不存在，账户分配无法执行": "Bot no longer exists; account connector assignment cannot be applied",
+    "配置已损坏或包含无效字段": "Configuration is corrupted or contains invalid fields",
+    "无法读取检查点文件": "Unable to read the checkpoint file",
+    "已开启 · 仅同步到 {0}": "On · Sync only to {0}",
+    "{0} 项 · 单 Bot 同步": "{0} items · Single-Bot sync",
+    "单 Bot 同步 · 待核实": "Single-Bot sync · Unconfirmed",
+    "仅同步到此 Bot · {0} 项资源库勾选": "Sync only to this Bot · Library selections: {0}",
+    "技能作用域已限定为 {0}，此 Bot 不分配技能": "Skill scope is limited to {0}; no skills are assigned to this Bot",
   })
 
   const statusKeys = {completed:'已完成',running:'正在同步',pending:'等待处理',failed:'失败',same:'已一致',drift:'检测到配置偏移',paused:'已暂停',unknown:'待核实',verified:'已核验',skipped:'已跳过'}
   const featureKeys = {connection:'网关连接',models:'模型',mcp:'连接器',skills:'技能',instructions:'指令',subagents:'子代理',accountConnectors:'账户权限'}
   const settingKeys = {botPlansCatalog:'Bot 配置方案',botPlans:'方案继承',planTrial:'方案试用',botInstructions:'追加指令',pausedModels:'暂停模型管理',modelGuards:'模型变更保护',botModels:'Bot 模型分配',resourceAssignments:'资源分配',accountConnectors:'账户权限',accountResolutions:'账户冲突处理',modelScope:'模型作用域',mcpScope:'连接器作用域',skillsScope:'技能作用域',syncConnection:'网关连接',syncAgentModels:'Bot 模型跟随',syncMcp:'连接器',syncSkills:'技能',syncInstructions:'指令',syncSubagents:'子代理',subagentNames:'选择的子代理名称',targetAgents:'目标 Bot',modelCapabilityRefs:'模型能力参考',officialProviders:'官方供应商优先顺序',prune:'清理已取消分配的资源',onDisconnect:'断开连接后',connectionSlug:'连接标识'}
-  const statusLabel = key => t(statusKeys[key] ?? '待核实')
-  const featureLabel = key => featureKeys[key] ? t(featureKeys[key]) : key
-  const settingLabel = key => settingKeys[key] ? t(settingKeys[key]) : key
+  const own = (obj, key) => typeof key === 'string' && Object.hasOwn(obj, key) ? obj[key] : undefined
+  const statusLabel = key => t(own(statusKeys, key) ?? '待核实')
+  const featureLabel = key => own(featureKeys, key) ? t(featureKeys[key]) : key
+  const settingLabel = key => own(settingKeys, key) ? t(settingKeys[key]) : key
   const languageFor = language => /^zh(?:[-_]|$)/i.test(String(language ?? '')) ? 'zh' : 'en'
   function format(key, values = [], language = 'en') {
-    const pattern = languageFor(language) === 'zh' ? key : ENGLISH[key] ?? key
+    const safeKey = String(key ?? '')
+    const pattern = languageFor(language) === 'zh' ? safeKey : own(ENGLISH, safeKey) ?? safeKey
     return pattern.replace(/\{(\d+)\}/g, (match, index) => index < values.length ? render(values[index], language) : match)
   }
   const CHINESE = {}
@@ -1108,11 +1129,11 @@
   }
   function translate(text, language = 'en') {
     if (typeof text !== 'string') return text
-    const source = CHINESE[text] ?? text
-    return languageFor(language) === 'zh' ? source : ENGLISH[source] ?? text
+    const source = own(CHINESE, text) ?? text
+    return languageFor(language) === 'zh' ? source : own(ENGLISH, source) ?? text
   }
   // Structured messages retain authored keys across API responses and language changes.
-  const message = (key, values = []) => ({ $ducoroMessage: CHINESE[key] ?? key, values })
+  const message = (key, values = []) => ({ $ducoroMessage: own(CHINESE, key) ?? key, values })
   const joinMessages = (values, separator = null) => ({ $ducoroList: values, separator })
   const dateTime = (value, timeOnly = false) => ({ $ducoroDate: value, timeOnly })
   function render(value, language) {
@@ -1127,17 +1148,19 @@
   }
   const textBindings = new WeakMap(), attributeBindings = new WeakMap()
   class Message {
-    constructor(key, values = []) { this.key = CHINESE[key] ?? key; this.values = values }
+    constructor(key, values = []) { this.key = own(CHINESE, key) ?? key; this.values = values }
     toString() { return format(this.key, this.values, globalThis.document?.documentElement?.lang ?? 'en') }
     toJSON() { return this.toString() }
   }
   // Descriptors let language changes redraw authored text without rebuilding
   // controls or touching input values, focus, names or unsaved assignments.
   function t(strings, ...values) {
+    if (strings == null) return ''
     if (strings instanceof Message) return strings
     if (strings?.$ducoroMessage && Array.isArray(strings.values)) return new Message(strings.$ducoroMessage, strings.values)
     if (Array.isArray(strings?.$ducoroList) || strings?.$ducoroDate) return new Message('{0}', [strings])
     if (typeof strings === 'string') return new Message(strings)
+    if (!Array.isArray(strings)) return new Message(String(strings))
     const key = strings.map((part, i) => part + (i < values.length ? `{${i}}` : '')).join('')
     return new Message(key, values)
   }

@@ -11,10 +11,12 @@
     b.className = "secondary";
     b.onclick = async () => {
       b.disabled = true;
+      b.dataset.independentBusy = "true";
       b.parentElement?.querySelector(".local-error")?.remove();
       try {
         await work();
       } catch (e) {
+        if (!b.isConnected || !b.parentElement) return;
         let note = b.parentElement.querySelector(".local-error");
         if (!note) {
           note = el("p");
@@ -24,7 +26,8 @@
         }
         setText(note, t(e.localizedMessage ?? e.message));
       } finally {
-        b.disabled = false;
+        delete b.dataset.independentBusy;
+        b.disabled = document.body.dataset.busy === "true";
       }
     };
     return b;
@@ -162,7 +165,7 @@
         .forEach((n) => {
           n.hidden = mode.value !== "custom";
         });
-      editorChanged();
+      editorDirty = true;
     };
   }
 
@@ -179,7 +182,7 @@
   model.wrap.querySelector("label").after(modelMode);
   modelMode.onchange = () => {
     model.input.hidden = modelMode.value !== "custom";
-    editorChanged();
+    editorDirty = true;
   };
 
   const scopeNotice = el("p", t("应用到 Bot 前请确认作用域变化。"));
@@ -194,7 +197,7 @@
   };
   const onEditorInput = (event) => {
     if (event.target.type !== "search" && !event.target.closest(".resource-search")) {
-      editorChanged();
+      editorDirty = true;
     }
   };
   fields.addEventListener("input", onEditorInput);
@@ -232,29 +235,30 @@
     }
   });
 
-  let targetPickerSignature = "";
-  let subagentPickerSignature = "";
-  function refreshPlans() {
-    if (!globalThis.DucoroWorkspace?.ready()) return;
-    refreshMcp();
-    refreshSkills();
-    modelChoices.replaceChildren();
-
+  const splitTokens = (value) =>
+    value
+      .split(/[\n,]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  let targetBotsSignature = "";
+  let subagentListSignature = "";
+  function syncTargetPicker() {
     const targetPicker = $("target-picker");
     const bots = DucoroResources.bots ?? [];
-    const targetVal = $("targetAgents").value;
-    const nextTargetSig = JSON.stringify([bots.map((b) => [b.id, b.name]), targetVal]);
-    if (nextTargetSig !== targetPickerSignature) {
-      targetPickerSignature = nextTargetSig;
+    const nextBotsSig = JSON.stringify(bots.map((b) => [b.id, b.name]));
+    const selectedTargets = new Set(splitTokens($("targetAgents").value));
+    if (nextBotsSig !== targetBotsSignature) {
+      targetBotsSignature = nextBotsSig;
       targetPicker.replaceChildren();
       for (const bot of bots) {
         const label = el("label");
         const check = el("input");
         label.className = "choice";
         check.type = "checkbox";
-        check.checked = targetVal.split("\n").includes(bot.id);
+        check.value = bot.id;
+        check.checked = selectedTargets.has(bot.id);
         check.onchange = () => {
-          const values = new Set($("targetAgents").value.split("\n").filter(Boolean));
+          const values = new Set(splitTokens($("targetAgents").value));
           if (check.checked) values.add(bot.id);
           else values.delete(bot.id);
           $("targetAgents").value = [...values].join("\n");
@@ -263,23 +267,29 @@
         label.append(check, el("span", `${bot.name} · ${bot.id}`));
         targetPicker.append(label);
       }
+      return;
     }
-
+    for (const check of targetPicker.querySelectorAll("input[type=checkbox]")) {
+      check.checked = selectedTargets.has(check.value);
+    }
+  }
+  function syncSubagentPicker() {
     const roles = $("subagent-picker");
     const subagents = DucoroResources.inventory?.library?.subagents ?? [];
-    const subagentVal = $("subagentNames").value;
-    const nextSubagentSig = JSON.stringify([subagents.map((x) => x.name), subagentVal]);
-    if (nextSubagentSig !== subagentPickerSignature) {
-      subagentPickerSignature = nextSubagentSig;
+    const nextListSig = JSON.stringify(subagents.map((x) => x.name));
+    const selectedRoles = new Set(splitTokens($("subagentNames").value));
+    if (nextListSig !== subagentListSignature) {
+      subagentListSignature = nextListSig;
       roles.replaceChildren();
       for (const item of subagents) {
         const label = el("label");
         const check = el("input");
         label.className = "choice";
         check.type = "checkbox";
-        check.checked = subagentVal.split("\n").includes(item.name);
+        check.value = item.name;
+        check.checked = selectedRoles.has(item.name);
         check.onchange = () => {
-          const values = new Set($("subagentNames").value.split("\n").filter(Boolean));
+          const values = new Set(splitTokens($("subagentNames").value));
           if (check.checked) values.add(item.name);
           else values.delete(item.name);
           $("subagentNames").value = [...values].join("\n");
@@ -291,7 +301,24 @@
       if (!roles.children.length) {
         roles.append(el("p", t("暂无可枚举子代理，可在上方按名称输入。")));
       }
+      return;
     }
+    for (const check of roles.querySelectorAll("input[type=checkbox]")) {
+      check.checked = selectedRoles.has(check.value);
+    }
+  }
+  $("targetAgents").addEventListener("input", syncTargetPicker);
+  $("targetAgents").addEventListener("change", syncTargetPicker);
+  $("subagentNames").addEventListener("input", syncSubagentPicker);
+  $("subagentNames").addEventListener("change", syncSubagentPicker);
+
+  function refreshPlans() {
+    if (!globalThis.DucoroWorkspace?.ready()) return;
+    refreshMcp();
+    refreshSkills();
+    modelChoices.replaceChildren();
+    syncTargetPicker();
+    syncSubagentPicker();
 
     for (const item of DucoroResources.inventory?.models ?? []) {
       const option = el("option");
@@ -308,12 +335,31 @@
     }
     model.input.hidden = modelMode.value !== "custom";
 
-    const draft = DucoroWorkspace.collect();
+    let draft;
+    try {
+      draft = DucoroWorkspace.collect();
+    } catch {
+      draft = DucoroWorkspace.saved() ?? {};
+    }
+    const catalog = draft.botPlansCatalog ?? {};
+    if (selected && !Object.hasOwn(catalog, selected)) {
+      selected = "";
+      targetDraft = null;
+      if (!editorDirty) {
+        modelMode.value = "inherit";
+        Object.values(modes).forEach((v) => {
+          v.value = "inherit";
+        });
+        [name, model, mcp, skills, instructions].forEach((f) => {
+          f.input.value = "";
+        });
+      }
+    }
     choices.replaceChildren();
     const fresh = el("option", t("新建方案"));
     fresh.value = "";
     choices.append(fresh);
-    for (const [id, p] of Object.entries(draft.botPlansCatalog ?? {})) {
+    for (const [id, p] of Object.entries(catalog)) {
       const option = el("option", p.name ?? id);
       option.value = id;
       choices.append(option);
@@ -331,7 +377,7 @@
         : Boolean(selected) && draft.botPlans?.[bot.id] === selected;
       check.onchange = () => {
         targetDraft = new Set([...targets.querySelectorAll("input:checked")].map((x) => x.value));
-        editorChanged();
+        editorDirty = true;
       };
       row.append(check, el("span", bot.name));
       targets.append(row);
@@ -436,6 +482,7 @@
     }
     editorDirty = false;
     selected = id;
+    targetDraft = null;
     DucoroWorkspace.stage(draft);
     refreshPlans();
     return true;
@@ -496,10 +543,13 @@
   }
 
   const live = card("diagnostics", t("同步进度与耗时"));
+  live.dataset.localControls = "true";
   const progressBox = el("div");
   live.append(progressBox);
+  const PROGRESS_ERROR_DELAYS = [1500, 3000, 6000, 15000, 30000];
   let polling = false;
   let pollTimer = null;
+  let pollFailures = 0;
   let pollDelay = 1500;
   let progressRead = null;
   const stepNames = {
@@ -511,7 +561,8 @@
     models: t("模型"),
   };
 
-  const progressVisible = () => !document.hidden && !$("diagnostics").hidden;
+  const progressVisible = () =>
+    !document.hidden && !$("diagnostics").hidden && Boolean(live.closest("details")?.open);
   const scheduleProgress = () => {
     clearTimeout(pollTimer);
     pollTimer = null;
@@ -531,6 +582,7 @@
       progressRead = new Date().toISOString();
       progressBox.replaceChildren();
       const row = report.current;
+      pollFailures = 0;
       pollDelay = row?.running ? 1500 : 10000;
       if (!row) {
         progressBox.append(el("p", t("暂无同步记录")));
@@ -558,6 +610,10 @@
       }
       progressBox.append(history);
     } catch (error) {
+      const errorDelay =
+        PROGRESS_ERROR_DELAYS[Math.min(pollFailures, PROGRESS_ERROR_DELAYS.length - 1)];
+      pollFailures++;
+      pollDelay = errorDelay;
       let note = live.querySelector(".poll-error");
       if (!note) {
         note = el("p");
@@ -565,7 +621,10 @@
         live.prepend(note);
       }
       const readAt = progressRead ? DucoroI18n.dateTime(progressRead) : t("尚无记录");
-      setText(note, t`更新失败，最后读取于 ${readAt}：${error.message}；请刷新进度重试。`);
+      setText(
+        note,
+        t`更新失败，最后读取于 ${readAt}：${t(error.localizedMessage ?? error.message)}；请刷新进度重试。`,
+      );
     } finally {
       polling = false;
       scheduleProgress();
@@ -587,12 +646,13 @@
   document.addEventListener("visibilitychange", progressVisibilityChanged);
   document.addEventListener("ducoro-tab", progressVisibilityChanged);
   document.addEventListener("ducoro-saving", () => {
-    void progress();
+    if (progressVisible()) void progress();
   });
 
   globalThis.DucoroTaskCenter.mount({ card, el, button, actions });
 
   const drift = card("diagnostics", t("配置漂移中心"));
+  drift.dataset.localControls = "true";
   const driftBox = el("div");
   drift.append(el("p", t("比较期望配置、当前配置和上次应用记录。内容证据不足的资源保留待核实。")));
   drift.append(
@@ -624,8 +684,10 @@
                 }
                 const draft = DucoroWorkspace.collect();
                 draft.pausedModels = (draft.pausedModels ?? []).filter((x) => x !== row.target);
+                if (draft.modelGuards) delete draft.modelGuards[row.target];
                 if (mode === "keep") {
                   draft.modelScope = "agents";
+                  draft.botModels ??= {};
                   draft.botModels[row.target] = row.current;
                 }
                 if (mode === "pause") draft.pausedModels.push(row.target);
@@ -649,7 +711,9 @@
   );
 
   const restore = card("checkpoint-section", t("配置检查点与选择性回退"));
+  restore.dataset.localControls = "true";
   const checkpointBox = el("div");
+  checkpointBox.dataset.localControls = "true";
   restore.append(el("p", t("手动备份保存已保存的配置，不含草稿；列表显示与当前配置的差异。")));
   restore.append(
     el(
@@ -674,8 +738,11 @@
               : t("空配置")
             : String(v);
 
+  let checkpointsGeneration = 0;
   async function refreshCheckpoints() {
+    const generation = ++checkpointsGeneration;
     const listing = await ducoroApi("checkpoints");
+    if (generation !== checkpointsGeneration) return;
     checkpointBox.className = "checkpoint-list";
     checkpointBox.replaceChildren();
     if (!listing.checkpoints.length) {
@@ -776,10 +843,12 @@
     section.className = "card";
     section.append(el("summary", t(title)), ...nodes);
     diagnostics.append(section);
+    return section;
   };
   const state = $("retry-state").closest("section");
   const verification = $("verify-results").closest("section");
-  group(t("进度与记录"), [live]);
+  const progressGroup = group(t("进度与记录"), [live]);
+  progressGroup.addEventListener("toggle", progressVisibilityChanged);
   group(t("配置核验"), [verification, drift]);
   group(t("异常排查"), [state]);
 

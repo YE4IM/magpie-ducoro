@@ -56,7 +56,7 @@
         <p class="catalog-help muted">读取当前 Ducoro 提供的目录；新模型随 Ducoro 更新后可在此同步。</p>
         <div id="catalog-message" class="notice" role="status" aria-live="polite" hidden></div>
         <details class="catalog-browser"><summary>查看上游模型目录</summary>
-          <label class="search-field"><span class="sr-only">搜索上游模型</span><input id="catalog-search" type="search" placeholder="搜索模型名称或供应商" autocomplete="off"></label>
+          <label class="search-field" data-local-controls="true"><span class="sr-only">搜索上游模型</span><input id="catalog-search" type="search" placeholder="搜索模型名称或供应商" autocomplete="off"></label>
           <p id="catalog-count" class="muted"></p><div id="catalog-list" class="catalog-list"></div>
         </details>
         <details><summary>模型匹配依据与能力差异</summary><p>自动匹配先识别模型身份，再按官方供应商优先顺序选择参考；手动指定优先于自动匹配。参考只描述能力，不改变请求路由。</p><button type="button" id="read-matches" class="secondary">重新读取匹配记录</button><p id="match-context" role="status"></p><div id="model-explanations">正在读取匹配记录…</div></details>
@@ -82,7 +82,7 @@
       <section class="card">
         <div class="card-heading"><div><h2>Bot 列表</h2></div><button type="button" id="refresh-bots" class="secondary">刷新列表</button></div>
         <div id="inventory-message" class="notice" role="status" hidden></div>
-        <div class="bot-toolbar"><label>搜索 Bot<input id="bot-search" type="search" placeholder="名称或 Bot ID"></label><label>筛选<select id="bot-filter"><option value="all">全部</option><option value="changed">有单项草稿</option><option value="failed">同步失败 / 待核实</option><option value="conflict">有权限冲突</option><option value="unavailable">模型不可用</option></select></label><button type="button" id="copy-bots" class="secondary">复制与批量分配</button></div>
+        <div class="bot-toolbar" data-local-controls="true"><label>搜索 Bot<input id="bot-search" type="search" placeholder="名称或 Bot ID"></label><label>筛选<select id="bot-filter"><option value="all">全部</option><option value="changed">有单项草稿</option><option value="failed">同步失败 / 待核实</option><option value="conflict">有权限冲突</option><option value="unavailable">模型不可用</option></select></label><button type="button" id="copy-bots" class="secondary">复制与批量分配</button></div>
         <div class="bot-status-line"><div><p id="bot-count" role="status"></p><p id="comparison-state" role="status"></p><details class="inventory-details"><summary>读取详情</summary><p id="inventory-state">正在读取 Ducoro Bot 和资源…</p></details></div><button id="check-comparison" type="button" class="secondary">重新检查差异</button></div><p id="filter-empty" hidden></p>
         <div id="assignments" class="rows"></div>
         <div id="assignment-empty" class="empty-state" hidden><span class="empty-icon" aria-hidden="true">◇</span><h3>尚无 Bot</h3><p>在 Ducoro 中创建 Bot 后刷新列表。</p></div>
@@ -91,7 +91,7 @@
     <section id="diagnostics" class="tab-content" hidden><p id="diagnostic-summary" class="notice">尚未读取同步状态。配置一致、读回核验与会话加载分别确认。</p>
       <div class="section-title report-toolbar"><div><h2>同步状态</h2><p>按需生成当前报告。</p></div><div class="button-group"><button type="button" id="refresh-report" class="secondary">重新查看报告</button><button type="button" id="retry-sync" class="secondary">重试同步</button></div></div>
       <section class="card"><h2>管理记录状态与重读</h2><p>若 state.json 无法读取、损坏或版本未知，插件会暂停同步并保留原件。请检查文件权限，或恢复原有有效备份后重新读取；不要删除或清空管理记录，以免丢失权限恢复信息。</p><button type="button" id="retry-state" class="secondary">重新读取管理记录</button><p id="state-message" role="status"></p></section>
-      <section class="card"><div class="card-heading"><h2>逐项结果核验</h2><button type="button" id="verify-results" class="secondary">重新读取并核验</button></div><p>配置核验成功不代表运行中的会话已加载。超时后先读取核验，再决定是否重试。</p><div id="verification-results" role="status">尚未核验</div></section>
+      <section class="card"><div class="card-heading"><h2>逐项结果核验</h2><button type="button" id="verify-results" class="secondary" data-independent-busy="true">重新读取并核验</button></div><p>配置核验成功不代表运行中的会话已加载。超时后先读取核验，再决定是否重试。</p><div id="verification-results" role="status">尚未核验</div></section>
       <div id="report-message" class="report-status" role="status" aria-live="polite" hidden></div>
       <section id="report-empty" class="card empty-state"><span class="empty-icon" aria-hidden="true">◎</span><h3>等待查看实时报告</h3><p>打开同步状态或点击「重新查看报告」时生成。</p><p class="muted">如暂时连接失败，请稍后重试；无需导入报告文件。</p></section>
       <section id="report-view" hidden>

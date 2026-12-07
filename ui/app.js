@@ -118,7 +118,9 @@
         DucoroI18n.setText(
           $(key + "-state"),
           $(key).checked
-            ? t("已开启 · 按 Bot 单独配置")
+            ? $(key).dataset.activeValue && $(key).dataset.activeValue !== "agents"
+              ? t`已开启 · 仅同步到 ${$(key).dataset.activeValue}`
+              : t("已开启 · 按 Bot 单独配置")
             : t("已关闭 · 全局同步"),
         );
     }
@@ -165,6 +167,7 @@
     async function refreshCatalog(force = false) {
       if (catalogBusy) return;
       catalogBusy = true;
+      $("sync-catalog").dataset.independentBusy = "true";
       $("sync-catalog").disabled = true;
       DucoroI18n.setText(
         $("sync-catalog"),
@@ -203,7 +206,9 @@
         }
         renderCatalog();
         const evidenceStale=!result.entriesUpdatedAt||(latestReportTime&&Date.parse(result.entriesUpdatedAt)<Date.parse(latestReportTime));
-        DucoroI18n.setText($("match-context"),t`匹配记录：${result.entriesUpdatedAt?DucoroI18n.dateTime(result.entriesUpdatedAt):t("尚未生成")} · ${result.syncing?t("正在更新"):evidenceStale?t("可能早于最新诊断，请只读刷新确认"):t("已读取")}。目录读取时间不代表匹配记录时间。`);
+        const baseContext = t`匹配记录：${result.entriesUpdatedAt?DucoroI18n.dateTime(result.entriesUpdatedAt):t("尚未生成")} · ${result.syncing?t("正在更新"):evidenceStale?t("可能早于最新诊断，请只读刷新确认"):t("已读取")}。目录读取时间不代表匹配记录时间。`;
+        $("match-context").dataset.baseText = String(baseContext);
+        DucoroI18n.setText($("match-context"), baseContext);
         message(
           result.stale
             ? t("上游暂不可用，正在显示上次成功读取的目录。请稍后重新同步。")
@@ -229,12 +234,13 @@
         );
       } finally {
         catalogBusy = false;
+        delete $("sync-catalog").dataset.independentBusy;
         DucoroI18n.setText($("sync-catalog"), t("↻ 同步上游模型列表"));
         $("sync-catalog").disabled = busy || !ready;
       }
     }
 
-    function setTab(name) {
+    function setTab(name, { skipRefresh = false } = {}) {
       for (const el of document.querySelectorAll("[data-tab]")) {
         const active = el.dataset.tab === name;
         el.classList.toggle("active", active);
@@ -245,7 +251,7 @@
       $("save-bar").hidden = name === "diagnostics";
       document.dispatchEvent(new CustomEvent("ducoro-tab", { detail: name }));
       if (name === "diagnostics" && ready) void refreshReport();
-      if (name === "resources" && ready) void DucoroResources.refresh();
+      if (name === "resources" && ready && !skipRefresh) void DucoroResources.refresh();
     }
 
     function populate(options, preserveResourceBaseline = false) {
@@ -309,6 +315,8 @@
 
     let undoDraft = null;
     let editDebounce;
+    let saving = false;
+    let actionInFlight = false;
     let draftWrite=Promise.resolve(),draftTimer,pendingDraft=null,draftTouched=false;
     const draftStatus=document.createElement('span');draftStatus.setAttribute('role','status');
     $('save-bar').querySelector('.save-status').append(draftStatus);
@@ -320,12 +328,12 @@
       draftWrite=draftWrite.catch(()=>{}).then(async()=>{
         try { await draftSession.write(value); } catch(error) { if(!pendingDraft)pendingDraft=value;throw error; }
       });
-      draftWrite.catch(error=>DucoroI18n.setText(draftStatus,t('草稿保存失败')+': '+error.message));
+      draftWrite.catch(error=>DucoroI18n.setText(draftStatus,t`${t('草稿保存失败')}：${t(error.localizedMessage??error.message)}`));
       return draftWrite;
     };
     const project = options => Object.fromEntries(EDITABLE_KEYS.map(key => [key, options[key]]));
     const persistDraft = (edited = null, collectError = null, knownChanged = null) => {
-      if(!ready || busy)return;
+      if(!ready || busy || saving)return;
       const changed = knownChanged ?? hasChanges(edited, collectError);
       if(!changed && !globalThis.DucoroPlanEditor?.snapshot()?.dirty){if(!draftTouched)return;draftTouched=false;pendingDraft={clear:true};clearTimeout(draftTimer);draftTimer=setTimeout(()=>void flushDraft(),350);return;}
       draftTouched=true;
@@ -333,19 +341,20 @@
         if (collectError) throw collectError;
         pendingDraft={base:project(baseline),options:project(edited ?? collect()),editor:globalThis.DucoroPlanEditor?.snapshot()??null};
       }
-      catch(error){DucoroI18n.setText(draftStatus,t('草稿保存失败')+': '+error.message);return;}
+      catch(error){DucoroI18n.setText(draftStatus,t`${t('草稿保存失败')}：${t(error.localizedMessage??error.message)}`);return;}
       clearTimeout(draftTimer);draftTimer=setTimeout(()=>void flushDraft(),350);
     };
     const restoreButton = document.createElement('button');restoreButton.type='button';DucoroI18n.setText(restoreButton,t('恢复本地草稿'));
     const undoButton = document.createElement('button');undoButton.type='button';DucoroI18n.setText(undoButton,t('撤销最近批量修改'));
     restoreButton.className=undoButton.className='secondary';
     {const menu=node('details',undefined,'save-more'),summary=node('summary',t('更多')),items=node('div',undefined,'save-menu');menu.append(summary,items);items.append($('reload'),$('preview'),restoreButton,undoButton);$('save-bar').querySelector('.save-actions').prepend(menu);draftStatus.className='draft-status';}
-    restoreButton.onclick=async()=>{try{clearTimeout(draftTimer);if(pendingDraft?.clear)await flushDraft();else pendingDraft=null;await draftWrite.catch(()=>{});const saved=await draftSession.read();if(!saved.options)return message(t('没有可恢复的本地草稿'));
+    restoreButton.onclick=async()=>{try{clearTimeout(draftTimer);pendingDraft=null;await draftWrite.catch(()=>{});const saved=await draftSession.read();if(!saved.options)return message(t('没有可恢复的本地草稿'));
       if(!matchesDraftBase(saved.base,baseline))return message(t('配置已变化，旧草稿未恢复'));
       DucoroWorkspace.stage({...collect(),...saved.options});globalThis.DucoroPlanEditor?.restore(saved.editor);}catch(error){message(t(error.localizedMessage??error.message),true);}};
-    undoButton.onclick=()=>{if(undoDraft){const value=undoDraft;undoDraft=null;populate(optionsForDisplay(value),true);dirty();document.dispatchEvent(new Event('ducoro-workspace'));}};
+    undoButton.onclick=()=>{if(!undoDraft)return;try{const value=undoDraft;undoDraft=null;populate(optionsForDisplay(value),true);dirty();document.dispatchEvent(new Event('ducoro-workspace'));}catch(error){message(DucoroComponents.errorText(error),true);}};
     addEventListener('pagehide',()=>{clearTimeout(editDebounce);persistDraft();void flushDraft();});
-    document.addEventListener('ducoro-editor-change',()=>{dirty();persistDraft();});
+    const scheduleDirty=()=>{clearTimeout(editDebounce);editDebounce=setTimeout(dirty,120);};
+    document.addEventListener('ducoro-editor-change',scheduleDirty);
     globalThis.DucoroWorkspace = { collect, saved: () => structuredClone(baseline), ready: () => ready && !busy, dirty: () => hasChanges(), stage(options) { if (!ready || busy) throw DucoroI18n.error(t("请等待当前操作完成")); clearTimeout(editDebounce); undoDraft=collect(); populate(optionsForDisplay(options), true); $("save-bar").hidden = false; dirty(); message(t("修改已加入草稿，请预览并保存。")); document.dispatchEvent(new Event("ducoro-workspace")); } };
 
     function hasChanges(edited = null, collectError = null) {
@@ -357,7 +366,7 @@
         const snapshot = edited ?? collect();
         changed = EDITABLE_KEYS.some(
           (key) =>
-            JSON.stringify(snapshot[key]) !== JSON.stringify(baseline[key]),
+            stable(snapshot[key]) !== stable(baseline[key]),
         );
       } catch {
         /* Duplicate/incomplete rows remain editable and are validated on save. */
@@ -377,7 +386,7 @@
       }
       const editorDirty = Boolean(globalThis.DucoroPlanEditor?.snapshot()?.dirty);
       const changedCount = edited
-        ? EDITABLE_KEYS.filter(key => JSON.stringify(edited[key]) !== JSON.stringify(baseline[key])).length
+        ? EDITABLE_KEYS.filter(key => stable(edited[key]) !== stable(baseline[key])).length
         : null;
       const changed = editorDirty || Boolean(collectError) || changedCount > 0;
       if (edited) { try { DucoroResources.updateSettings(edited); } catch {} }
@@ -394,11 +403,35 @@
     function setBusy(value) {
       busy = value;
       document.body.dataset.busy = String(value);
-      for (const el of document.querySelectorAll(
+      const controls = document.querySelectorAll(
         'input:not([type="file"]),textarea,select,button:not([data-tab])',
-      ))
-        el.disabled = value || !ready;
-      if (!value && ready) {
+      );
+      if (value) {
+        for (const el of controls) {
+          if (el.closest('dialog, [data-independent-busy="true"]')) continue;
+          if (!Object.hasOwn(el.dataset, "busyPrevDisabled")) {
+            el.dataset.busyPrevDisabled = el.disabled ? "1" : "0";
+          }
+          el.disabled = true;
+        }
+        return;
+      }
+      for (const el of controls) {
+        if (el.closest('dialog, [data-independent-busy="true"]')) {
+          delete el.dataset.busyPrevDisabled;
+          continue;
+        }
+        if (!ready) {
+          el.disabled = true;
+          delete el.dataset.busyPrevDisabled;
+          continue;
+        }
+        if (Object.hasOwn(el.dataset, "busyPrevDisabled")) {
+          if (el.dataset.busyPrevDisabled === "0") el.disabled = false;
+          delete el.dataset.busyPrevDisabled;
+        }
+      }
+      if (ready) {
         for (const row of document.querySelectorAll(".reference-row"))
           row.querySelector(".ref-value").disabled =
             row.querySelector(".ref-disabled").checked;
@@ -417,8 +450,12 @@
       try {
         const raw = await globalThis.magpie.options.get();
         baseline = optionsForDisplay(raw ?? {});
+        undoDraft = null;
         populate(baseline);
         ready = true;
+        for (const el of document.querySelectorAll("#switches input, #reload, #preview")) {
+          el.dataset.busyPrevDisabled = "0";
+        }
         message("");
         setBusy(false);
         document.dispatchEvent(new Event("ducoro-workspace"));
@@ -442,6 +479,9 @@
     }
 
     async function save() {
+      if (busy || actionInFlight) return;
+      actionInFlight = true;
+      saving = true;
       try {
         clearTimeout(editDebounce);
         await globalThis.DucoroPlanEditor?.commit();
@@ -481,7 +521,11 @@
         const savedAt = Date.now();
         const watch = ++syncWatch;
         const saved = await globalThis.magpie.options.set(options);
-        await flushDraft().catch(()=>{});
+        undoDraft = null;
+        clearTimeout(draftTimer);
+        pendingDraft = null;
+        draftTouched = false;
+        await draftWrite.catch(() => {});
         await draftSession.clear().catch(error=>DucoroI18n.setText(draftStatus,t(error.localizedMessage??error.message)));
         baseline = optionsForDisplay(saved ?? options);
         populate(baseline);
@@ -505,6 +549,8 @@
           true,
         );
       } finally {
+        saving = false;
+        actionInFlight = false;
         setBusy(false);
         document.dispatchEvent(new Event("ducoro-workspace"));
       }
@@ -524,6 +570,7 @@
             if (!busy) {
               ++reportRequest;
               reportBusy = false;
+              delete $("refresh-report").dataset.independentBusy;
               $("refresh-report").disabled = busy || !ready;
               showReport(report);
               message(
@@ -633,10 +680,15 @@
         const go = node("button", issue.targets.length ? t("定位 Bot 并重新读取") : t("前往相关设置"), "secondary");
         go.type = "button";
         go.addEventListener("click", () => {
-          setTab(issue.targets.length ? "resources" : "settings");
-          if (issue.targets.length) { void DucoroResources.refresh().then(()=>DucoroResources.focusBot(issue.targets[0],issue.message)); }
-          else if(issue.feature === "models")void openMapping(issue);
-          else DucoroComponents.reveal($("switches"));
+          if (issue.targets.length) {
+            setTab("resources", { skipRefresh: true });
+            void DucoroResources.refresh();
+            DucoroResources.focusBot(issue.targets[0], issue.message);
+          } else {
+            setTab("settings");
+            if (issue.feature === "models") void openMapping(issue);
+            else DucoroComponents.reveal($("switches"));
+          }
         });
         const actions = node("div", undefined, "button-group action-row");
         actions.append(go);
@@ -656,13 +708,20 @@
       $("references").closest("details").open=true;
       DucoroI18n.setText($("match-context"),t`诊断来源：${issue.message}。正在重新读取对应记录…`);
       await refreshCatalog(false);
-      DucoroI18n.setText($("match-context"),t`诊断来源：${issue.message}。${$("match-context").textContent} 没有记录表示证据待更新。`);
+      const baseText = $("match-context").dataset.baseText;
+      DucoroI18n.setText(
+        $("match-context"),
+        baseText
+          ? t`诊断来源：${issue.message}。${baseText} 没有记录表示证据待更新。`
+          : t`诊断来源：${issue.message}。没有记录表示证据待更新。`,
+      );
       DucoroComponents.reveal(evidence);
     }
 
     async function refreshReport() {
       const request = ++reportRequest;
       reportBusy = true;
+      $("refresh-report").dataset.independentBusy = "true";
       $("refresh-report").disabled = true;
       $("report-empty").hidden = true;
       message(t("正在生成实时诊断报告…"), false, "report-message");
@@ -681,6 +740,7 @@
       } finally {
         if (request === reportRequest) {
           reportBusy = false;
+          delete $("refresh-report").dataset.independentBusy;
           $("refresh-report").disabled = busy || !ready;
         }
       }
@@ -733,6 +793,8 @@
     $("sync-catalog").addEventListener("click", () => refreshCatalog(true));
     $("catalog-search").addEventListener("input", renderCatalog);
     $("preview").addEventListener("click", async () => {
+      if (busy || actionInFlight) return;
+      actionInFlight = true;
       try {
         clearTimeout(editDebounce);
         await globalThis.DucoroPlanEditor?.commit();
@@ -742,27 +804,54 @@
       } catch (error) {
         message(DucoroComponents.errorText(error), true);
       } finally {
+        actionInFlight = false;
         setBusy(false);
       }
     });
+    let retryStateBusy = false;
     $("retry-state").addEventListener("click", async () => {
+      if (retryStateBusy) return;
+      retryStateBusy = true;
+      const button = $("retry-state");
+      button.dataset.independentBusy = "true";
+      button.disabled = true;
       try {
-        const state=await ducoroApi("state-status");
+        const state = await ducoroApi("state-status");
+        void globalThis.DucoroRestoreReview?.refresh();
+        const corruptOrUnreadable =
+          state.status === "state-corrupt" ||
+          (!state.readable && state.status !== "missing");
+        $("state-message").className = corruptOrUnreadable ? "notice error" : "";
         DucoroI18n.setText(
           $("state-message"),
-          t(
-            state.pending ? t("记录已读取；恢复复核尚未完成，自动同步继续暂停。") : t("管理记录已只读检查；未请求同步。"),
-          ),
+          corruptOrUnreadable
+            ? t("管理记录已损坏或版本不兼容，请保留原文件并恢复有效备份。")
+            : t(
+                state.pending
+                  ? t("记录已读取；恢复复核尚未完成，自动同步继续暂停。")
+                  : t("管理记录已只读检查；未请求同步。"),
+              ),
         );
       } catch (error) {
+        $("state-message").className = "notice error";
         DucoroI18n.setText(
           $("state-message"),
           t(DucoroComponents.errorText(error)),
         );
+      } finally {
+        retryStateBusy = false;
+        delete button.dataset.independentBusy;
+        button.disabled = busy || !ready;
       }
     });
     $("refresh-report").addEventListener("click", refreshReport);
+    let retrySyncBusy = false;
     $("retry-sync").addEventListener("click", async () => {
+      if (retrySyncBusy) return;
+      retrySyncBusy = true;
+      const button = $("retry-sync");
+      button.dataset.independentBusy = "true";
+      button.disabled = true;
       try {
         await ducoroApi("retry", {});
         document.dispatchEvent(new Event("ducoro-operation-queued"));
@@ -777,6 +866,10 @@
           true,
           "report-message",
         );
+      } finally {
+        retrySyncBusy = false;
+        delete button.dataset.independentBusy;
+        button.disabled = busy || !ready;
       }
     });
 

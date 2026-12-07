@@ -466,7 +466,7 @@ pre, code {
 .inspector-controls { margin-block: .75rem; }
 .inspector-controls :is(select, input) { min-width: 0; max-width: 100%; }
 .bot-inspector ul { list-style: none; padding: 0; }
-.bot-inspector li { padding-block: .75rem; border-top: 1px solid var(--border, #8885); }
+.bot-inspector li { padding-block: .75rem; border-top: 1px solid var(--line); }
 .bot-inspector li p { margin-block: .25rem .5rem; }
 .comparison-grid.inspector-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .inspector-pair p { white-space: normal; overflow-wrap: anywhere; }
@@ -492,7 +492,7 @@ html[lang=en] .bot-summary { grid-template-columns: minmax(140px, 1.2fr) minmax(
   .resource-field + .resource-field, .scope-field + .scope-field { border-top: 1px solid var(--line); padding-top: 10px; }
   .resource-field + .resource-field { padding-top: 14px; }
   .bot-summary { grid-template-columns: minmax(130px, 1.2fr) minmax(100px, 1fr) auto; gap: 8px 12px; }
-  .bot-identity { grid-row: span 2; }
+  .bot-identity { grid-row: span 3; }
   .bot-current, .bot-connectors, .bot-skills { grid-column: 2; }
   .bot-configure { grid-column: 3; grid-row: 1 / span 3; }
   .bot-resource-grid { grid-template-rows: none; row-gap: 18px; }
@@ -551,6 +551,28 @@ html[lang=en] .bot-summary { grid-template-columns: minmax(140px, 1.2fr) minmax(
 
 @media (forced-colors: active) {
   select { appearance: auto; -webkit-appearance: auto; background-image: none; }
+  .toggle-control input, .switch-card input.toggle-input {
+    forced-color-adjust: none;
+    border-color: ButtonText;
+    background: Canvas;
+  }
+  .toggle-control input::after, .switch-card input.toggle-input::after {
+    background: ButtonText;
+  }
+  .toggle-control input:checked, .switch-card input.toggle-input:checked {
+    border-color: Highlight;
+    background: Highlight;
+  }
+  .toggle-control input:checked::after, .switch-card input.toggle-input:checked::after {
+    background: HighlightText;
+  }
+  .toggle-control input:disabled, .switch-card input.toggle-input:disabled {
+    border-color: GrayText;
+    background: Canvas;
+  }
+  .toggle-control input:disabled::after, .switch-card input.toggle-input:disabled::after {
+    background: GrayText;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

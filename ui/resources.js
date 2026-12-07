@@ -2,13 +2,36 @@
 (() => {
   const { t } = globalThis.DucoroI18n;
 
-  function resource(options, inventory, bot, kind) {
+  function makeLibrarySets(inventory) {
+    const library = inventory?.library;
+    if (!library) return null;
+    return {
+      mcp: Array.isArray(library.mcp) ? new Set(library.mcp.map((item) => item.name)) : null,
+      skills: Array.isArray(library.skills)
+        ? new Set(library.skills.map((item) => item.name))
+        : null,
+    };
+  }
+
+  function resource(options, inventory, bot, kind, librarySet = null) {
     const title = kind === "mcp" ? t("连接器") : t("技能");
     if (bot.runtime !== "pi-agent") return t`${title}：资源库分配不支持`;
     if (!options[kind === "mcp" ? "syncMcp" : "syncSkills"]) {
       return t`${title}：同步已关闭`;
     }
     const scope = options[kind === "mcp" ? "mcpScope" : "skillsScope"];
+    const singleBotScope = scope !== "global" && scope !== "agents";
+    const capability = inventory?.capabilities?.[kind === "mcp" ? "botMcp" : "botSkills"];
+    if ((scope === "agents" || scope === bot.id) && capability === "unavailable") {
+      return t`${title}：分配命令不可用`;
+    }
+    const library = inventory?.library?.[kind];
+    if (singleBotScope) {
+      if (bot.id !== scope) return t`${title}：${t("不分配")}`;
+      return t`${title}：${
+        Array.isArray(library) ? t`${library.length} 项 · 单 Bot 同步` : t("单 Bot 同步 · 待核实")
+      }`;
+    }
     const explicit =
       scope === "agents" ? options.resourceAssignments?.[bot.id]?.[kind] : undefined;
     const plan = scope === "agents" ? DucoroPlans.planFor(options, bot.id) : undefined;
@@ -19,15 +42,10 @@
         : plan?.[kind] !== undefined
           ? t("方案")
           : t("继承");
-    const capability = inventory?.capabilities?.[kind === "mcp" ? "botMcp" : "botSkills"];
-    if (scope === "agents" && capability === "unavailable") {
-      return t`${title}：分配命令不可用`;
-    }
-    const library = inventory?.library?.[kind];
     if (values !== undefined) {
-      const missing =
-        Array.isArray(library) &&
-        values.some((name) => !library.some((item) => item.name === name));
+      const set =
+        librarySet ?? (Array.isArray(library) ? new Set(library.map((item) => item.name)) : null);
+      const missing = Boolean(set) && values.some((name) => !set.has(name));
       if (!values.length) return t`${title}：${t("不分配")}`;
       const suffix = missing ? t(" · 含不可用项") : "";
       return t`${title}：${t`${values.length} 项 · ${mode}${suffix}`}`;
@@ -37,7 +55,7 @@
     }`;
   }
 
-  function project(options, inventory, bot, equipmentCount) {
+  function project(options, inventory, bot, equipmentCount, librarySets = null) {
     const account = options.accountConnectors?.[bot.id];
     const count = account !== undefined ? Object.keys(account).length : equipmentCount;
     const supported = ["pi-agent", "claude-code", "codex"].includes(bot.runtime);
@@ -48,27 +66,28 @@
         : count === undefined
           ? t(" · 账户待查看")
           : t` · 账户 ${count} 项${account !== undefined ? t("（草稿）") : ""}`;
+    const sets = librarySets ?? makeLibrarySets(inventory);
     const unavailable = ["mcp", "skills"].some((kind) => {
       const scope = kind === "mcp" ? "mcpScope" : "skillsScope";
-      const library = inventory?.library?.[kind];
+      const set = sets?.[kind];
       const plan = DucoroPlans.planFor(options, bot.id);
       const values = options.resourceAssignments?.[bot.id]?.[kind] ?? plan?.[kind];
       return (
         bot.runtime === "pi-agent" &&
         options[kind === "mcp" ? "syncMcp" : "syncSkills"] &&
         options[scope] === "agents" &&
-        Array.isArray(library) &&
-        values?.some((name) => !library.some((item) => item.name === name))
+        Boolean(set) &&
+        values?.some((name) => !set.has(name))
       );
     });
     return {
       unavailable,
-      connectors: t`${resource(options, inventory, bot, "mcp")}${accountText}`,
-      skills: resource(options, inventory, bot, "skills"),
+      connectors: t`${resource(options, inventory, bot, "mcp", sets?.mcp)}${accountText}`,
+      skills: resource(options, inventory, bot, "skills", sets?.skills),
     };
   }
 
-  globalThis.DucoroBotSummary = { project };
+  globalThis.DucoroBotSummary = { project, makeLibrarySets };
 })();
 
 // Keep the summary projector in the same served script as its consumers.
@@ -81,7 +100,9 @@ if (typeof document !== "undefined") {
     let issues = [];
     let draft = {};
     let data = null;
+    let inventoryToken = null;
     let refreshBusy = false;
+    let refreshPromise = null;
     let activeDrawer = null;
     let comparison = null;
     let comparisonState = "idle";
@@ -91,6 +112,18 @@ if (typeof document !== "undefined") {
     let refreshController = null;
     let comparisonRequest = 0;
     let draftEditTimer;
+    let pendingFocus = null;
+    const jumpReasons = new Map();
+    let botsById = new Map();
+
+    const showResourceError = (error) => {
+      const box = $("message");
+      if (!box) return;
+      DucoroI18n.setText(box, t(DucoroComponents.errorText(error)));
+      box.classList.add("error");
+      box.hidden = false;
+      DucoroComponents.reveal(box);
+    };
 
     const invalidateComparison = () => {
       clearTimeout(draftEditTimer);
@@ -100,6 +133,10 @@ if (typeof document !== "undefined") {
       for (const note of document.querySelectorAll(".comparison-freshness")) {
         DucoroI18n.setText(note, t("草稿已变化，可点击「预览变化」重新核对。"));
       }
+    };
+    const scheduleInvalidateComparison = () => {
+      clearTimeout(draftEditTimer);
+      draftEditTimer = setTimeout(invalidateComparison, 120);
     };
 
     const onDraftEdit = (event) => {
@@ -111,15 +148,17 @@ if (typeof document !== "undefined") {
         return;
       }
       if (event.type === "input" && event.target.matches?.('textarea,input:not([type="checkbox"]):not([type="radio"])')) {
-        clearTimeout(draftEditTimer);
-        draftEditTimer = setTimeout(invalidateComparison, 120);
+        scheduleInvalidateComparison();
         return;
       }
       invalidateComparison();
     };
     document.addEventListener("input", onDraftEdit);
     document.addEventListener("change", onDraftEdit);
-    document.addEventListener("ducoro-editor-change", invalidateComparison);
+    document.addEventListener("ducoro-editor-change", scheduleInvalidateComparison);
+    document.addEventListener("ducoro-configuration-saved", () => {
+      clearTimeout(draftEditTimer);
+    });
 
     const equipmentCounts = new Map();
     const notify = () => {
@@ -164,7 +203,7 @@ if (typeof document !== "undefined") {
         return box;
       }
       if (
-        draft[scopeKey] === "agents" &&
+        (draft[scopeKey] === "agents" || draft[scopeKey] === bot.id) &&
         data?.capabilities?.[key === "mcp" ? "botMcp" : "botSkills"] === "unavailable"
       ) {
         box.append(
@@ -194,12 +233,14 @@ if (typeof document !== "undefined") {
       details.append(el("summary", t`选择${title}`));
       const choices = el("div", undefined, "choices");
       details.append(choices);
-      const names = [...new Set([...all.map((x) => x.name), ...(values ?? [])])];
+      const allSet = new Set(all.map((x) => x.name));
+      const valueSet = new Set(values ?? []);
+      const names = [...new Set([...allSet, ...valueSet])];
       for (const name of names) {
         picked(
           choices,
-          t`${name}${all.some((x) => x.name === name) ? "" : t("（当前不可用）")}`,
-          (values ?? []).includes(name),
+          t`${name}${allSet.has(name) ? "" : t("（当前不可用）")}`,
+          valueSet.has(name),
           (checked) => {
             const currentAssignment = (draft.resourceAssignments[bot.id] ??= {});
             const set = new Set(currentAssignment[key] ?? []);
@@ -225,10 +266,13 @@ if (typeof document !== "undefined") {
         if (!resolved) {
           try { resolved = DucoroPlans.resolve(draft); } catch { resolved = draft; }
         }
+        const scope = draft[scopeKey];
         const effective =
-          draft[scopeKey] === "global"
+          scope === "global" || scope === bot.id
             ? all.map((x) => x.name)
-            : resolved.resourceAssignments?.[bot.id]?.[key] ?? all.map((x) => x.name);
+            : scope === "agents"
+              ? resolved.resourceAssignments?.[bot.id]?.[key] ?? all.map((x) => x.name)
+              : [];
         const source = DucoroPlans.source(draft, bot.id, key);
         const enabled = draft[key === "mcp" ? "syncMcp" : "syncSkills"];
         const sourceName =
@@ -246,11 +290,11 @@ if (typeof document !== "undefined") {
       }
 
       const sync = () => {
-        const global = draft[scopeKey] === "global";
-        mode.disabled = global;
-        mode.dataset.locked = String(global);
-        details.hidden = global || mode.value !== "custom";
-        box.querySelector(".inherit-note").hidden = !global;
+        const perBot = draft[scopeKey] === "agents";
+        mode.disabled = !perBot;
+        mode.dataset.locked = String(!perBot);
+        details.hidden = !perBot || mode.value !== "custom";
+        box.querySelector(".inherit-note").hidden = perBot;
       };
 
       mode.addEventListener("change", () => {
@@ -274,10 +318,16 @@ if (typeof document !== "undefined") {
       const notes = el("div", undefined, "resource-notes");
       const evidence = el("details", undefined, "resource-evidence");
       evidence.dataset.resourceKind = `${key}-evidence`;
+      const scopeNoteText =
+        draft[scopeKey] === "global" || draft[scopeKey] === "agents"
+          ? t`全局同步 · ${all.length} 项资源库勾选`
+          : draft[scopeKey] === bot.id
+            ? t`仅同步到此 Bot · ${all.length} 项资源库勾选`
+            : t`技能作用域已限定为 ${draft[scopeKey]}，此 Bot 不分配技能`;
       evidence.append(
         el("summary", t("来源与同步依据")),
         el("p", t("来自 Magpie 资源库")),
-        el("p", t`全局同步 · ${all.length} 项资源库勾选`, "inherit-note muted"),
+        el("p", scopeNoteText, "inherit-note muted"),
       );
       notes.append(details, evidence);
       box.append(mode, notes);
@@ -332,6 +382,7 @@ if (typeof document !== "undefined") {
         const nextExpected =
           model.value || DucoroPlans.planFor(draft, bot.id)?.model || data.defaultModel;
         DucoroI18n.setText(expectedNote, t`Magpie 期望：${expectedText(nextExpected)}`);
+        updateSourceNote();
       });
 
       const expected =
@@ -340,22 +391,24 @@ if (typeof document !== "undefined") {
           : data.defaultModel;
       const expectedNote = el("p", t`Magpie 期望：${expectedText(expected)}`, "effective-summary");
       const notes = el("div", undefined, "resource-notes");
-      const modelSource = DucoroPlans.source(draft, bot.id, "model");
-      const modelSourceLabel =
-        modelSource.type === "plan"
-          ? modelSource.plan
-          : modelSource.type === "override"
-            ? t("单项指定")
-            : t("全局设置");
-      notes.append(
-        expectedNote,
-        el(
-          "p",
+      const sourceNote = el("p");
+      const updateSourceNote = () => {
+        const modelSource = DucoroPlans.source(draft, bot.id, "model");
+        const modelSourceLabel =
+          modelSource.type === "plan"
+            ? modelSource.plan
+            : modelSource.type === "override"
+              ? t("单项指定")
+              : t("全局设置");
+        DucoroI18n.setText(
+          sourceNote,
           t`来源：${modelSourceLabel} · ${
             draft.syncAgentModels ? t("已启用") : t("已关闭，配置保留")
           }`,
-        ),
-      );
+        );
+      };
+      updateSourceNote();
+      notes.append(expectedNote, sourceNote);
       if (data.capabilities?.botModelWrite !== "available") {
         notes.append(el("p", t("模型写入命令不可用或未确认，其他资源可独立同步。"), "muted"));
       }
@@ -402,23 +455,24 @@ if (typeof document !== "undefined") {
       return box;
     }
 
-    function updateAccountSummary(botId) {
-      for (const card of $("assignments").children) {
-        if (card.dataset.botId !== botId) continue;
-        updateBotSummary(card, data?.bots?.find((bot) => bot.id === botId));
-        const summary = card.querySelector(".account-summary");
-        if (!summary) continue;
-        if (Object.hasOwn(draft.accountConnectors, botId)) {
-          const count = Object.keys(draft.accountConnectors[botId]).length;
-          DucoroI18n.setText(summary, count ? t`已选择 ${count} 项` : t("不分配"));
-        } else {
-          DucoroI18n.setText(
-            summary,
-            equipmentCounts.has(botId)
-              ? t`已配备 ${equipmentCounts.get(botId)} 项`
-              : t("配备待查看"),
-          );
-        }
+    function updateAccountSummary(botId, bot = null, cardNode = null, { skipBotSummary = false } = {}) {
+      const card = cardNode ?? botCards.get(botId)?.node;
+      if (!card) return;
+      if (!skipBotSummary) {
+        updateBotSummary(card, bot ?? botsById.get(botId) ?? data?.bots?.find((b) => b.id === botId));
+      }
+      const summary = card.querySelector(".account-summary");
+      if (!summary) return;
+      if (Object.hasOwn(draft.accountConnectors, botId)) {
+        const count = Object.keys(draft.accountConnectors[botId]).length;
+        DucoroI18n.setText(summary, count ? t`已选择 ${count} 项` : t("不分配"));
+      } else {
+        DucoroI18n.setText(
+          summary,
+          equipmentCounts.has(botId)
+            ? t`已配备 ${equipmentCounts.get(botId)} 项`
+            : t("配备待查看"),
+        );
       }
     }
 
@@ -600,7 +654,7 @@ if (typeof document !== "undefined") {
                         }
                         DucoroI18n.setText(
                           summary,
-                          t`${item.name} · 已选择 ${allow.size} 项工具`,
+                          t`${item.name}${item.status === "connected" ? "" : t("（当前未连接）")} · 已选择 ${allow.size} 项工具`,
                         );
                         updateAccountSummary(bot.id);
                       },
@@ -667,7 +721,10 @@ if (typeof document !== "undefined") {
       void load();
     }
 
-    const fingerprint = (value) => JSON.stringify(value ?? null);
+    const fingerprint = (value) =>
+      globalThis.DucoroUI?.stable
+        ? globalThis.DucoroUI.stable(value ?? null)
+        : JSON.stringify(value ?? null);
     function changedBot(id) {
       const botKeys = [
         "botModels",
@@ -689,8 +746,11 @@ if (typeof document !== "undefined") {
     function applyFilters() {
       const query = $("bot-search").value.trim().toLowerCase();
       const filter = $("bot-filter").value;
-      const botsById = new Map((data?.bots ?? []).map((bot) => [bot.id, bot]));
+      const botsByIdLocal = botsById.size
+        ? botsById
+        : new Map((data?.bots ?? []).map((bot) => [bot.id, bot]));
       const rowsById = new Map((comparison?.rows ?? []).map((row) => [row.id, row]));
+      const librarySets = globalThis.DucoroBotSummary.makeLibrarySets(data);
       const failedIds = new Set(issues.flatMap((issue) => issue.targets ?? []));
       const awaiting = ["conflict", "unavailable"].includes(filter) && comparisonState !== "ready";
       let visible = 0;
@@ -698,12 +758,18 @@ if (typeof document !== "undefined") {
 
       for (const card of $("assignments").children) {
         const id = card.dataset.botId;
-        const bot = botsById.get(id);
+        const bot = botsByIdLocal.get(id);
         const row = rowsById.get(id);
         const isChanged = changedBot(id);
         if (bot && isChanged) dirtyCount++;
         const projected = bot
-          ? globalThis.DucoroBotSummary.project(draft, data, bot, equipmentCounts.get(bot.id))
+          ? globalThis.DucoroBotSummary.project(
+              draft,
+              data,
+              bot,
+              equipmentCounts.get(bot.id),
+              librarySets,
+            )
           : null;
         const flags = {
           changed: isChanged,
@@ -820,12 +886,15 @@ if (typeof document !== "undefined") {
       const apply = el("button", t("确认写入草稿"), "primary");
       const cancel = el("button", t("关闭"), "secondary");
       apply.disabled = true;
+      apply.dataset.independentBusy = "true";
       let plan = null;
       dialog.addEventListener("change", () => {
         plan = null;
         apply.disabled = true;
+        notice.className = "";
       });
       preview.onclick = () => {
+        notice.className = "";
         plan = {
           source: source.value,
           targets: [...targets].filter((id) => id !== source.value),
@@ -876,7 +945,15 @@ if (typeof document !== "undefined") {
       comparisonState = "loading";
       applyFilters();
       try {
-        const result = await ducoroApi("preview", options, apiOptions);
+        const token = apiOptions.inventoryToken ?? inventoryToken;
+        const requestOptions = token
+          ? {
+              ...apiOptions,
+              inventoryToken: token,
+              headers: { ...(apiOptions.headers ?? {}), "x-ducoro-inventory": token },
+            }
+          : apiOptions;
+        const result = await ducoroApi("preview", options, requestOptions);
         if (guard.request !== comparisonRequest || guard.roster !== requestId) return false;
         if (guard.revision !== draftRevision) {
           comparisonState = "stale";
@@ -896,11 +973,22 @@ if (typeof document !== "undefined") {
 
     $("check-comparison").onclick = async () => {
       const button = $("check-comparison");
+      button.dataset.independentBusy = "true";
       button.disabled = true;
       try {
-        await checkComparison(structuredClone(globalThis.DucoroResources.getDraft?.() ?? draft));
+        let snapshot;
+        try {
+          snapshot = structuredClone(globalThis.DucoroResources.getDraft?.() ?? draft);
+        } catch (error) {
+          comparisonState = "failed";
+          applyFilters();
+          DucoroI18n.setText($("comparison-state"), t(DucoroComponents.errorText(error)));
+          return;
+        }
+        await checkComparison(snapshot);
       } finally {
-        button.disabled = false;
+        delete button.dataset.independentBusy;
+        button.disabled = document.body.dataset.busy === "true";
       }
     };
 
@@ -923,8 +1011,40 @@ if (typeof document !== "undefined") {
       }
     }
 
+    function flushPendingFocus() {
+      if (!pendingFocus) return false;
+      const { id, reason, kind } = pendingFocus;
+      const card = botCards.get(id)?.node;
+      if (!card) return false;
+      if (reason) {
+        jumpReasons.set(id, reason);
+        let note = card.querySelector(".jump-reason");
+        if (!note) {
+          note = el("p", undefined, "jump-reason notice");
+          card.prepend(note);
+        }
+        DucoroI18n.setText(note, reason);
+      }
+      if (kind === "instructions") {
+        pendingFocus = null;
+        DucoroPlanEditor?.focusBot(id);
+        return true;
+      }
+      card.querySelector(".bot-editor").open = true;
+      const field = ["model", "skills", "mcp"].includes(kind)
+        ? card.querySelector(`[data-setting="${kind}"] h3`)
+        : null;
+      DucoroComponents.reveal(field ?? card.querySelector("h3"));
+      if (kind === "accountConnectors") {
+        card.querySelector(".account-actions button")?.click();
+      }
+      pendingFocus = null;
+      return true;
+    }
+
     const botCards = new Map();
     function render() {
+      botsById = new Map((data?.bots ?? []).map((bot) => [bot.id, bot]));
       const openDetails = new Set(
         [...$("assignments").querySelectorAll("details[open]")].map(
           (node) =>
@@ -997,12 +1117,15 @@ if (typeof document !== "undefined") {
               t`读取于 ${DucoroI18n.dateTime(comparison.updatedAt, true)}`,
             );
           }
-          updateAccountSummary(bot.id);
+          updateAccountSummary(bot.id, bot, cached.node, { skipBotSummary: true });
           continue;
         }
 
         const card = el("section", undefined, "assignment-row");
         card.dataset.botId = bot.id;
+        if (jumpReasons.has(bot.id)) {
+          card.append(el("p", jumpReasons.get(bot.id), "jump-reason notice"));
+        }
         const heading = el("div", undefined, "bot-heading");
         const editor = el("details", undefined, "bot-editor");
         editor.open = openDetails.has(`${bot.id}:bot-editor`);
@@ -1034,9 +1157,13 @@ if (typeof document !== "undefined") {
         if (draft.pausedModels?.includes(bot.id)) {
           const resume = el("button", t("恢复模型管理"), "secondary");
           resume.onclick = () => {
-            const next = DucoroWorkspace.collect();
-            next.pausedModels = next.pausedModels.filter((id) => id !== bot.id);
-            DucoroWorkspace.stage(next);
+            try {
+              const next = DucoroWorkspace.collect();
+              next.pausedModels = (next.pausedModels ?? []).filter((id) => id !== bot.id);
+              DucoroWorkspace.stage(next);
+            } catch (error) {
+              showResourceError(error);
+            }
           };
           heading.append(el("strong", t("模型管理已暂停")), resume);
         }
@@ -1056,7 +1183,11 @@ if (typeof document !== "undefined") {
           reset.type = "button";
           reset.className = "secondary";
           reset.onclick = () => {
-            DucoroWorkspace.stage(DucoroPlans.clearOverrides(DucoroWorkspace.collect(), bot.id));
+            try {
+              DucoroWorkspace.stage(DucoroPlans.clearOverrides(DucoroWorkspace.collect(), bot.id));
+            } catch (error) {
+              showResourceError(error);
+            }
           };
           content.append(reset);
         }
@@ -1090,6 +1221,13 @@ if (typeof document !== "undefined") {
           content.append(details);
         }
 
+        for (const node of card.querySelectorAll("details")) {
+          node.open = openDetails.has(
+            `${bot.id}:${node.dataset.resourceKind ?? node.className}`,
+          );
+        }
+
+        const targetCard = cached ? cached.node : card;
         if (cached) {
           DucoroComponents.preserveFocus(cached.node, () =>
             cached.node.replaceChildren(...card.childNodes),
@@ -1100,24 +1238,20 @@ if (typeof document !== "undefined") {
           botCards.set(bot.id, { node: card, signature });
           place(card);
         }
-        updateAccountSummary(bot.id);
+        updateAccountSummary(bot.id, bot, targetCard, { skipBotSummary: true });
         if (document.body.dataset.busy === "true") {
-          for (const input of (botCards.get(bot.id)?.node ?? card).querySelectorAll(
-            "input,select,button",
-          )) {
+          for (const input of targetCard.querySelectorAll("input,select,button")) {
+            if (input.closest('dialog, [data-independent-busy="true"]')) continue;
+            if (!Object.hasOwn(input.dataset, "busyPrevDisabled")) {
+              input.dataset.busyPrevDisabled = input.disabled ? "1" : "0";
+            }
             input.disabled = true;
           }
         }
       }
 
-      for (const node of $("assignments").querySelectorAll("details")) {
-        node.open = openDetails.has(
-          `${node.closest("[data-bot-id]")?.dataset.botId}:${
-            node.dataset.resourceKind ?? node.className
-          }`,
-        );
-      }
       applyFilters();
+      if (!refreshBusy) flushPendingFocus();
     }
 
     document.addEventListener("ducoro-language", () => {
@@ -1131,6 +1265,7 @@ if (typeof document !== "undefined") {
         ++draftRevision;
         refreshController?.abort();
         refreshBusy = false;
+        refreshPromise = null;
         closeAccountDrawer();
         if (!preserveBaseline) baseline = structuredClone(options);
         draft = structuredClone(options);
@@ -1165,29 +1300,10 @@ if (typeof document !== "undefined") {
       focusBot(id, reason, kind) {
         $("bot-search").value = id;
         $("bot-filter").value = "all";
+        if (reason) jumpReasons.set(id, reason);
+        pendingFocus = { id, reason, kind };
         applyFilters();
-        const card = botCards.get(id)?.node;
-        if (!card) return;
-        if (reason) {
-          let note = card.querySelector(".jump-reason");
-          if (!note) {
-            note = el("p", undefined, "jump-reason notice");
-            card.prepend(note);
-          }
-          DucoroI18n.setText(note, reason);
-        }
-        if (kind === "instructions") {
-          DucoroPlanEditor?.focusBot(id);
-          return;
-        }
-        card.querySelector(".bot-editor").open = true;
-        const field = ["model", "skills", "mcp"].includes(kind)
-          ? card.querySelector(`[data-setting="${kind}"] h3`)
-          : null;
-        DucoroComponents.reveal(field ?? card.querySelector("h3"));
-        if (kind === "accountConnectors") {
-          card.querySelector(".account-actions button")?.click();
-        }
+        if (!refreshBusy) flushPendingFocus();
       },
       showComparison(value) {
         ++comparisonRequest;
@@ -1241,65 +1357,80 @@ if (typeof document !== "undefined") {
       get bots() {
         return data?.bots ?? [];
       },
+      getInventoryToken() {
+        return inventoryToken;
+      },
       get refreshing() {
         return refreshBusy;
       },
-      async refresh() {
-        if (refreshBusy) return;
+      refresh() {
+        if (refreshBusy) return refreshPromise;
         refreshBusy = true;
         const request = ++requestId;
         ++comparisonRequest;
         refreshController = new AbortController();
         const signal = refreshController.signal;
+        $("refresh-bots").dataset.independentBusy = "true";
         $("refresh-bots").disabled = true;
         DucoroI18n.setText($("inventory-state"), t("正在刷新 Bot 和资源…"));
-        try {
-          const next = await ducoroApi("inventory", undefined, { signal });
-          if (request !== requestId) return;
-          // A failed source is not an empty source. Preserve a successful roster
-          // and all draft assignments until the source can be read again.
-          data = {
-            ...next,
-            bots: next.bots ?? data?.bots ?? null,
-            library: next.library ?? data?.library ?? null,
-          };
-          comparison = null;
-          comparisonState = "idle";
-          render();
-          document.dispatchEvent(new Event("ducoro-inventory"));
-          document.dispatchEvent(new Event("ducoro-controls"));
-          DucoroI18n.setText(
-            $("inventory-message"),
-            t(
-              DucoroI18n.joinMessages(
-                (next.warningMessages ?? next.warnings).map((x) => t(x)),
-                " ",
-              ),
-            ),
-          );
-          $("inventory-message").hidden = !next.warnings.length;
-          DucoroI18n.setText(
-            $("inventory-state"),
-            next.bots
-              ? t`${next.bots.length} 个 Bot · 刷新于 ${DucoroI18n.dateTime(next.updatedAt, true)} · 未保存的选择已保留`
-              : t("Bot 列表读取失败，现有选择已保留。"),
-          );
-          const snapshot = structuredClone(globalThis.DucoroResources.getDraft?.() ?? draft);
-          if (await checkComparison(snapshot, { inventoryToken: next.inventoryToken, signal })) {
+        refreshPromise = (async () => {
+          try {
+            const next = await ducoroApi("inventory", undefined, { signal });
+            if (request !== requestId) return;
+            inventoryToken = next.inventoryToken ?? null;
+            // A failed source is not an empty source. Preserve a successful roster
+            // and all draft assignments until the source can be read again.
+            data = {
+              ...next,
+              bots: next.bots ?? data?.bots ?? null,
+              library: next.library ?? data?.library ?? null,
+            };
+            comparison = null;
+            comparisonState = "idle";
+            render();
+            flushPendingFocus();
             document.dispatchEvent(new Event("ducoro-inventory"));
             document.dispatchEvent(new Event("ducoro-controls"));
+            DucoroI18n.setText(
+              $("inventory-message"),
+              t(
+                DucoroI18n.joinMessages(
+                  (next.warningMessages ?? next.warnings).map((x) => t(x)),
+                  " ",
+                ),
+              ),
+            );
+            $("inventory-message").hidden = !next.warnings.length;
+            DucoroI18n.setText(
+              $("inventory-state"),
+              next.bots
+                ? t`${next.bots.length} 个 Bot · 刷新于 ${DucoroI18n.dateTime(next.updatedAt, true)} · 未保存的选择已保留`
+                : t("Bot 列表读取失败，现有选择已保留。"),
+            );
+            let snapshot = draft;
+            try {
+              snapshot = structuredClone(globalThis.DucoroResources.getDraft?.() ?? draft);
+            } catch {}
+            if (await checkComparison(snapshot, { inventoryToken: next.inventoryToken, signal })) {
+              document.dispatchEvent(new Event("ducoro-inventory"));
+              document.dispatchEvent(new Event("ducoro-controls"));
+            }
+          } catch (error) {
+            if (request === requestId) {
+              DucoroI18n.setText($("inventory-state"), t(DucoroComponents.errorText(error)));
+            }
+          } finally {
+            if (request === requestId) {
+              refreshBusy = false;
+              refreshPromise = null;
+              delete $("refresh-bots").dataset.independentBusy;
+              $("refresh-bots").disabled = document.body.dataset.busy === "true";
+              flushPendingFocus();
+              document.dispatchEvent(new Event("ducoro-controls"));
+            }
           }
-        } catch (error) {
-          if (request === requestId) {
-            DucoroI18n.setText($("inventory-state"), t(DucoroComponents.errorText(error)));
-          }
-        } finally {
-          if (request === requestId) {
-            refreshBusy = false;
-            $("refresh-bots").disabled = document.body.dataset.busy === "true";
-            document.dispatchEvent(new Event("ducoro-controls"));
-          }
-        }
+        })();
+        return refreshPromise;
       },
     };
   })();

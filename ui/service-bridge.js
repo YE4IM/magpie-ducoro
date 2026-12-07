@@ -77,7 +77,8 @@
       globalThis.DucoroI18n.applyDocument(value.lang ?? navigator.language);
       globalThis.DucoroLanguageInitialized = true;
     });
-    globalThis.ducoroApi = async (path, body, { signal, inventoryToken } = {}) => {
+    globalThis.ducoroApi = async (path, body, opts = {}) => {
+      const { signal, inventoryToken, headers } = opts ?? {};
       const deadline = Date.now() + (path === "preview" ? 45000 : 25000);
       const payload = body === undefined ? undefined : JSON.stringify(body);
       const keepalive = path === "draft" && payload !== undefined && new TextEncoder().encode(payload).length < 60000;
@@ -90,6 +91,7 @@
             cache: "no-store",
             keepalive,
             headers: {
+              ...(headers && typeof headers === "object" ? headers : {}),
               ...(inventoryToken ? {'x-ducoro-inventory':inventoryToken} : {}),
               "X-Ducoro-Language": document.documentElement.lang,
               "X-Ducoro-Token": document.querySelector(
@@ -136,8 +138,11 @@
       try {
         value = await response.json();
       } catch {
-        throw DucoroI18n.error(
-          t("页面服务返回内容无效，请重新打开 Ducoro 页面。"),
+        throw Object.assign(
+          DucoroI18n.error(
+            t("页面服务返回内容无效，请重新打开 Ducoro 页面。"),
+          ),
+          { status: response.status },
         );
       }
       if (!response.ok) {

@@ -25,7 +25,7 @@
 
 import { chmod, readFile, realpath, rm, stat } from "node:fs/promises"
 import { homedir } from "node:os"
-import { basename, dirname, join } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 
 import { syncAccountConnectors } from "./lib/account-connectors.mjs"
@@ -97,11 +97,17 @@ const normalizeModel = (model) => {
 // arrays of objects/strings and plain id-keyed objects alike.
 const modelIds = (models) => {
   if (Array.isArray(models)) {
-    return models
-      .map((m) => (typeof m === "string" ? m : str(m?.id)))
-      .filter(Boolean)
+    return [
+      ...new Set(
+        models
+          .map((m) => (typeof m === "string" ? m.trim() : str(m?.id)))
+          .filter(Boolean),
+      ),
+    ]
   }
-  if (models && typeof models === "object") return Object.keys(models).filter(Boolean)
+  if (models && typeof models === "object") {
+    return [...new Set(Object.keys(models).map((k) => k.trim()).filter(Boolean))]
+  }
   return []
 }
 
@@ -165,6 +171,7 @@ const createEngine = (input = {}, options = {}) => {
 
   let totalForRound = null
   let capabilitiesForRound = null
+  let latestCapabilities = null
   let watching = false
   let stopped = false
   let lifecycleGeneration = 0
@@ -174,11 +181,15 @@ const createEngine = (input = {}, options = {}) => {
   let wakeFallback = () => {}
   let watchDegraded = false
   let checkingFallback = false
+  let fallbackPromise = null
   let pageService = null
   let dirtySkillPaths = new Set()
   let roundSkillPaths = null
   let dirtyFeatures = new Set()
   let roundFeatures = null
+  let fullSkillScanPending = false
+  let lastVisitedFeatures = new Set()
+  let roundWasSuperseded = false
   let syncing = false
   let disconnectNoted = false
   let gatewayMissingSince = null
@@ -207,6 +218,8 @@ const createEngine = (input = {}, options = {}) => {
     isWatching: () => watching,
     onDirtyFeature: (feature) => dirtyFeatures.add(feature),
     hasPendingProbes: () => mcp.hasPendingProbes(),
+    getVisitedFeatures: () => lastVisitedFeatures,
+    isRoundSuperseded: () => roundWasSuperseded,
   })
   const { requestRetry, trigger } = scheduler
 
@@ -313,7 +326,7 @@ const createEngine = (input = {}, options = {}) => {
 
   // ---------------------------------------------------------- adapters
 
-  const capabilityCatalog = createCapabilityCatalog({ run: gatewayRun, log })
+  const capabilityCatalog = createCapabilityCatalog({ run, log })
   const modelSync = createModelSync({
     operations,
     opts: runtimeOpts,
@@ -342,7 +355,10 @@ const createEngine = (input = {}, options = {}) => {
     capabilityCatalog,
     diagnostics,
     readJsonDetailed,
-    setCapabilitiesForRound: (value) => { capabilitiesForRound = value },
+    setCapabilitiesForRound: (value) => {
+      capabilitiesForRound = value
+      latestCapabilities = value
+    },
   })
 
   const isSuperseded = () => watching && scheduler.isPending()
@@ -360,6 +376,7 @@ const createEngine = (input = {}, options = {}) => {
   })
 
   const mcp = createMcpSync({
+    opts,
     dryRun,
     run,
     getState: () => state,
@@ -510,6 +527,7 @@ const createEngine = (input = {}, options = {}) => {
       const connected = Boolean(gwUrl && key)
 
       if (!connected) {
+        latestCapabilities = null
         await handleDisconnected()
         diagnostics.stage("connection", "skipped")
         diagnostics.stage("models", "skipped")
@@ -532,7 +550,10 @@ const createEngine = (input = {}, options = {}) => {
     } catch (e) {
       if (e?.code !== "GATEWAY_SUPERSEDED") {
         log("connection sync error:", e?.message ?? e)
+        diagnostics.stage("connection", "pending")
         requestRetry("gateway-sync")
+      } else {
+        roundWasSuperseded = true
       }
     } finally {
       if (activeGatewayController === controller) activeGatewayController = null
@@ -572,9 +593,10 @@ const createEngine = (input = {}, options = {}) => {
       await loadState()
       controls = await readOperationControls(stateDir)
     } catch (error) {
-      diagnostics.retry(error.code)
-      log(error.message)
-      requestRetry(error.code)
+      const code = typeof error?.code === "string" && error.code ? error.code : "sync-failed"
+      diagnostics.retry(code)
+      log(error?.message ?? error)
+      requestRetry(code)
       return
     }
     roundRetries = manualRetries.take(state.operations)
@@ -637,7 +659,8 @@ const createEngine = (input = {}, options = {}) => {
         pruneSkills: (lib) => skills.pruneSkills(lib, { resourcePlan, desiredPlan }),
         syncMcp: () => mcp.syncMcp({ resourcePlan, desiredPlan }),
         syncTotal,
-        syncSkills: (lib) => skills.syncSkills(lib, { resourcePlan, desiredPlan, roundSkillPaths }),
+        syncSkills: (lib, extra) =>
+          skills.syncSkills(lib, { resourcePlan, desiredPlan, roundSkillPaths, ...extra }),
         diagnostics,
         state,
         opts,
@@ -645,12 +668,24 @@ const createEngine = (input = {}, options = {}) => {
         log,
         setTotal: (value) => { totalForRound = value },
       })
+      if (resourcePlan && wants("mcp")) lastVisitedFeatures.add("mcp")
+      if (wants("total")) lastVisitedFeatures.add("total")
+      if (resourcePlan && wants("skills") && !skills.hasPendingRetryScopes()) {
+        lastVisitedFeatures.add("skills")
+      }
     }
     try {
       if (wants("accounts")) {
-        await progress.step("accounts", () =>
+        const accountResult = await progress.step("accounts", () =>
           syncAccountConnectors({ options: opts, state, run, save: saveState, operations }),
         )
+        if (accountResult?.incomplete) {
+          diagnostics.stage("mcp", "pending", {
+            ...(resourcePlan ? { targets: resourcePlan.mcpScopes } : {}),
+            count: Object.keys(state.mcp).length,
+          })
+        }
+        lastVisitedFeatures.add("accounts")
       }
     } catch (error) {
       log("account connector synchronization pending:", error.message)
@@ -659,6 +694,9 @@ const createEngine = (input = {}, options = {}) => {
     }
     if (wants("gateway") && !stopped && (!watching || !scheduler.isPending())) {
       await progress.step("models", () => syncGateway(reason))
+      if (!roundWasSuperseded) lastVisitedFeatures.add("gateway")
+    } else if (wants("gateway") && watching && scheduler.isPending()) {
+      roundWasSuperseded = true
     }
   }
 
@@ -705,7 +743,16 @@ const createEngine = (input = {}, options = {}) => {
         ["file-change", "coalesced", "page-retry-failed"].includes(reason) ||
         reason.startsWith("page-operation:")
       roundFeatures = scopedReason && changes.size && !changes.has("all") ? changes : null
-      roundSkillPaths = roundFeatures && skillPaths.size ? skillPaths : null
+      if (fullSkillScanPending && (!roundFeatures || roundFeatures.has("skills"))) {
+        roundSkillPaths = null
+      } else {
+        roundSkillPaths = roundFeatures && skillPaths.size ? skillPaths : null
+      }
+      const startingFullSkillScan =
+        (!roundFeatures || roundFeatures.has("skills")) && roundSkillPaths === null
+      if (startingFullSkillScan) fullSkillScanPending = true
+      lastVisitedFeatures = new Set()
+      roundWasSuperseded = false
       scheduler.consumeRetryRequested()
       mcp.invalidateListCache()
       skills.resetRound()
@@ -715,10 +762,8 @@ const createEngine = (input = {}, options = {}) => {
       progress.begin(reason, metricsSnapshot())
       diagnostics.begin(reason, roundFeatures)
       run.beginRound()
-      if (!roundFeatures) {
-        totalForRound = null
-        capabilitiesForRound = null
-      }
+      totalForRound = null
+      capabilitiesForRound = null
       try {
         await syncAllUnlocked(reason)
       } catch (error) {
@@ -726,10 +771,20 @@ const createEngine = (input = {}, options = {}) => {
         await diagnostics.complete({ state, total: totalForRound, capabilities: capabilitiesForRound })
         throw error
       }
+      if (
+        startingFullSkillScan &&
+        !scheduler.isPending() &&
+        !roundWasSuperseded &&
+        !skills.hasPendingRetryScopes() &&
+        lastVisitedFeatures.has("skills")
+      ) {
+        fullSkillScanPending = false
+      }
       if (scheduler.isPending()) {
         for (const feature of roundFeatures ?? ["all"]) dirtyFeatures.add(feature)
         for (const path of roundSkillPaths ?? []) dirtySkillPaths.add(path)
       }
+      if (skills.hasPendingRetryScopes()) dirtyFeatures.add("skills")
       if (!dryRun && stateLoaded) {
         if (!roundFeatures && !scheduler.isPending() && !scheduler.wasRetryRequested()) {
           await operations.retire(null)
@@ -741,8 +796,12 @@ const createEngine = (input = {}, options = {}) => {
           nowMs - lastMaintainedAt >= 300_000 ||
           (state.operations && Object.keys(state.operations).length > 500)
         ) {
-          await maintainLocalRecords(stateDir, state, saveState)
-          lastMaintainedAt = nowMs
+          try {
+            await maintainLocalRecords(stateDir, state, saveState)
+            lastMaintainedAt = nowMs
+          } catch (e) {
+            log("local record maintenance skipped:", e?.message ?? e)
+          }
         }
       }
       await diagnostics.complete({ state, total: totalForRound, capabilities: capabilitiesForRound })
@@ -786,10 +845,10 @@ const createEngine = (input = {}, options = {}) => {
   const getReport = () => diagnostics.read({ syncing, watchDegraded })
   const getModelCatalog = async (force) => ({
     ...(await capabilityCatalog.snapshot(force)),
-    entriesUpdatedAt: capabilitiesForRound?.updatedAt ?? null,
-    entriesRoundId: capabilitiesForRound?.roundId ?? null,
+    entriesUpdatedAt: latestCapabilities?.updatedAt ?? null,
+    entriesRoundId: latestCapabilities?.roundId ?? null,
     syncing,
-    entries: (capabilitiesForRound?.entries ?? []).map(
+    entries: (latestCapabilities?.entries ?? []).map(
       ({ id, status, source, reference, commonCapabilities, warnings }) => ({
         id,
         status,
@@ -802,17 +861,18 @@ const createEngine = (input = {}, options = {}) => {
   })
 
   const canonicalPath = async (target) => {
-    const resolved = await realpath(target).catch(() => null)
+    const absTarget = resolve(target)
+    const resolved = await realpath(absTarget).catch(() => null)
     if (resolved) return resolved
     const missing = []
-    let cursor = target
+    let cursor = absTarget
     while (dirname(cursor) !== cursor) {
       missing.unshift(basename(cursor))
       cursor = dirname(cursor)
       const parent = await realpath(cursor).catch(() => null)
       if (parent) return join(parent, ...missing)
     }
-    return target
+    return absTarget
   }
 
   const start = async () => {
@@ -879,6 +939,7 @@ const createEngine = (input = {}, options = {}) => {
             ]),
           refresh: () => watchManager.refreshWatches(),
           changed: () => {
+            if (!watching || generation !== lifecycleGeneration) return
             if (fallbackRequired) {
               skills.invalidateSkillCache()
               trigger("watch-fallback", 0)
@@ -886,7 +947,13 @@ const createEngine = (input = {}, options = {}) => {
           },
         })
         if (watchDegraded) {
-          await poll({ skipRefresh: true, backoff: false })
+          const initPoll = poll({ skipRefresh: true, backoff: false })
+          fallbackPromise = initPoll
+          try {
+            await initPoll
+          } finally {
+            if (fallbackPromise === initPoll) fallbackPromise = null
+          }
           if (!watching || generation !== lifecycleGeneration) return
         }
         const checkFallback = async () => {
@@ -894,25 +961,33 @@ const createEngine = (input = {}, options = {}) => {
           clearTimeout(watchFallback)
           watchFallback = null
           checkingFallback = true
-          let delay = 1000
-          try {
-            fallbackRequired = watchDegraded
-            if (watchDegraded) {
-              delay = await poll({ backoff: true })
-            } else {
-              await watchManager.refreshWatches()
-              poll.reset()
+          const task = (async () => {
+            let delay = 1000
+            try {
+              fallbackRequired = watchDegraded
+              if (watchDegraded) {
+                delay = await poll({ backoff: true })
+              } else {
+                await watchManager.refreshWatches()
+                poll.reset()
+              }
+            } catch (e) {
+              log("watch fallback scan deferred:", e?.message ?? e)
+            } finally {
+              if (generation === lifecycleGeneration) checkingFallback = false
             }
-          } catch (e) {
-            log("watch fallback scan deferred:", e?.message ?? e)
+            if (watching && generation === lifecycleGeneration) {
+              if (!watchDegraded) poll.reset()
+              clearTimeout(watchFallback)
+              watchFallback = setTimeout(checkFallback, watchDegraded ? delay : 300000)
+              watchFallback.unref?.()
+            }
+          })()
+          fallbackPromise = task
+          try {
+            await task
           } finally {
-            checkingFallback = false
-          }
-          if (watching && generation === lifecycleGeneration) {
-            if (!watchDegraded) poll.reset()
-            clearTimeout(watchFallback)
-            watchFallback = setTimeout(checkFallback, watchDegraded ? delay : 300000)
-            watchFallback.unref?.()
+            if (fallbackPromise === task) fallbackPromise = null
           }
         }
         wakeFallback = () => {
@@ -931,6 +1006,7 @@ const createEngine = (input = {}, options = {}) => {
         watchFallback = setTimeout(checkFallback, watchDegraded ? 1000 : 300000)
         watchFallback.unref?.()
         interval = setInterval(() => {
+          if (!watching || generation !== lifecycleGeneration) return
           void watchManager.refreshWatches()
           trigger("interval", 0)
         }, Math.max(30_000, Number(opts.intervalMs) || DEFAULTS.intervalMs))
@@ -949,13 +1025,14 @@ const createEngine = (input = {}, options = {}) => {
   }
 
   const stop = async ({ fromStart = false } = {}) => {
-    lifecycleGeneration++
+    const stopGen = ++lifecycleGeneration
     stopped = true
     watching = false
     scheduler.clearTimers()
     clearInterval(interval)
     clearTimeout(watchFallback)
     interval = watchFallback = null
+    wakeFallback = () => {}
     interruptGatewayReads()
     mcp.clearProbes()
     watchManager.closeAll()
@@ -964,19 +1041,27 @@ const createEngine = (input = {}, options = {}) => {
     await svc?.close()
     if (!fromStart && startingPromise) {
       await startingPromise.catch(() => {})
-      const lateSvc = pageService
-      pageService = null
-      await lateSvc?.close()
-      watchManager.closeAll()
+      if (lifecycleGeneration === stopGen) {
+        const lateSvc = pageService
+        pageService = null
+        await lateSvc?.close()
+        watchManager.closeAll()
+      }
     }
     await watchManager.waitForRefresh()
+    await fallbackPromise
     await scheduler.waitForActiveRun()
+    if (lifecycleGeneration !== stopGen) return
     mcp.clearProbes()
     await mcp.drainMcpProbes()
+    if (lifecycleGeneration !== stopGen) return
     scheduler.reset()
     wakeFallback = () => {}
     watchDegraded = false
     checkingFallback = false
+    fullSkillScanPending = false
+    skills.clearPendingRetryScopes()
+    latestCapabilities = null
     dirtyFeatures.clear()
     dirtySkillPaths.clear()
     roundFeatures = null

@@ -24,17 +24,19 @@ import { createOperationStore } from '../lib/operation-store.mjs';
 import { createReadCoordinator } from '../lib/performance.mjs';
 import { accountRevision, planAccountConnector, samePolicy } from '../lib/account-plan.mjs';
 import { syncAccountConnectors } from '../lib/account-connectors.mjs';
-import { desiredResources } from '../lib/resource-plan.mjs';
-import { planResourceScopes } from '../lib/resource-scopes.mjs';
+import { desiredResources, mapServer } from '../lib/resource-plan.mjs';
+import { findUnavailableAssignments, planResourceScopes, scopedLibrary } from '../lib/resource-scopes.mjs';
+import { createSkillArtifacts } from '../lib/skill-artifacts.mjs';
+import { acquireSyncLock } from '../lib/sync-lock.mjs';
 import { readSkillBundle, skillFingerprint } from '../lib/skill-bundle.mjs';
-import { deleteStateBackup, readManagedState, saveManagedState } from '../lib/state-store.mjs';
+import { deleteStateBackup, readManagedState, restoreStateBackup, saveManagedState } from '../lib/state-store.mjs';
 import { buildSyncPreview } from '../lib/sync-preview.mjs';
-import { createTotalSync } from '../lib/total.mjs';
+import { mergeInstructions, createTotalSync } from '../lib/total.mjs';
 import { verifyConfiguration } from '../lib/verification.mjs';
 import { createFallbackPoll, sourceFingerprint } from '../lib/watch-fallback.mjs';
 import { resolveLocalDucoroHome } from '../lib/local-home.mjs';
 import { DEFAULTS } from '../lib/defaults.mjs';
-import { stableStringify } from '../lib/utils.mjs';
+import { sha256, stableStringify } from '../lib/utils.mjs';
 import * as PlanRules from '../lib/plan-rules.mjs';
 import '../ui/i18n.js';
 import '../ui/defaults.js';
@@ -1155,4 +1157,541 @@ test('regression: sourceFingerprint symlinks/modes, prototype safety, mcpPrefix 
     run: async args => (args.join(' ') === 'agent list' ? { ok: true, json: [{ id: 'agt-1', modelPreference: { runtime: 'pi-agent', connectionSlug: DEFAULTS.connectionSlug, model: 'old' } }] } : { ok: true, json: {} }),
   });
   assert.equal(vDisconnected.rows.find(r => r.feature === 'models').status, 'skipped');
+});
+
+test('regression(wave1): createReadCoordinator generation, bypassCache, >90s timeout, and invalid timeoutMs', async () => {
+  let releasePreRound;
+  const preRoundGate = new Promise(resolve => { releasePreRound = resolve; });
+  const observed = [];
+  let calls = 0;
+  const coord = createReadCoordinator(async (args, options) => {
+    calls++;
+    observed.push({ args, options: { ...options } });
+    if (calls === 1) {
+      await preRoundGate;
+      return { ok: true, json: { seq: 1 } };
+    }
+    return { ok: true, json: { seq: calls } };
+  });
+
+  // Pre-round in-flight read must not populate roundCache after beginRound().
+  const preRound = coord(['mcp', 'list']);
+  coord.beginRound();
+  releasePreRound();
+  assert.equal((await preRound).json.seq, 1);
+  const postRound = await coord(['mcp', 'list']);
+  assert.equal(postRound.json.seq, 2);
+  assert.equal(calls, 2);
+
+  // Cached hit in same round, then bypassCache skips cache and strips bypassCache option.
+  const cachedHit = await coord(['mcp', 'list']);
+  assert.equal(cachedHit.json.seq, 2);
+  assert.equal(calls, 2);
+  const bypassed = await coord(['mcp', 'list'], { bypassCache: true, timeoutMs: 7500 });
+  assert.equal(bypassed.json.seq, 3);
+  assert.equal(calls, 3);
+  assert.equal(Object.hasOwn(observed.at(-1).options, 'bypassCache'), false);
+
+  // timeoutMs > 90_000 is not collapsed into the 5s-90s 'default' bucket or truncated.
+  const longRead = await coord(['mcp', 'show', 'srv'], { timeoutMs: 120_000 });
+  assert.equal(longRead.ok, true);
+  assert.equal(observed.at(-1).options.timeoutMs, 120_000);
+
+  // Non-finite and <= 0 timeoutMs reject with RangeError.
+  for (const bad of [0, -10, Number.NaN, Number.POSITIVE_INFINITY]) {
+    await assert.rejects(() => coord(['mcp', 'list'], { timeoutMs: bad }), RangeError);
+  }
+  coord.endRound();
+});
+
+test('regression(wave1): createCommandRunner redacts --header bearer/raw values and --flag=value secrets', async () => {
+  const secrets = [];
+  const run = createCommandRunner({
+    opts: { cli: 'ducoro' },
+    dryRun: true,
+    rememberSecret: (value, meta) => secrets.push({ value, primary: meta?.primary }),
+    log: () => {},
+    getGatewaySignal: () => null,
+    gatewayAbortError: () => Error('superseded'),
+  });
+
+  await run([
+    'mcp', 'add',
+    '--header', 'Authorization: Bearer tok-secret-1,X-Api-Key: raw-secret-2',
+    '--api-key=ak-secret-3',
+    '--env=FOO=env-secret-4,BAR=env-secret-5',
+  ]);
+
+  const values = new Set(secrets.map(s => s.value));
+  assert.ok(values.has('Bearer tok-secret-1'));
+  assert.ok(values.has('tok-secret-1'));
+  assert.ok(values.has('raw-secret-2'));
+  assert.ok(values.has('ak-secret-3'));
+  assert.ok(values.has('env-secret-4'));
+  assert.ok(values.has('env-secret-5'));
+});
+
+test('regression(wave1): operation-store preserves retryIds when paused or skipped by selection', async () => {
+  const state = { operations: {} };
+  const store = createOperationStore({ getState: () => state, save: async () => {} });
+
+  const id = await store.begin('mcp', 'global', 'srv', { url: 'http://127.0.0.1' });
+  assert.ok(id);
+  await store.finish(id, false, [], Error('conflict'));
+
+  // Paused operation must not consume retryIds.
+  store.reset({ controls: { [id]: { paused: true } }, retryIds: [id] });
+  assert.equal(await store.begin('mcp', 'global', 'srv', { url: 'http://127.0.0.1' }), null);
+  assert.equal(store.remainingRetries().has(id), true);
+
+  // Skipped due to another selection must not consume retryIds.
+  store.reset({ selection: 'other-operation-id', retryIds: [id] });
+  assert.equal(await store.begin('mcp', 'global', 'srv', { url: 'http://127.0.0.1' }), null);
+  assert.equal(store.remainingRetries().has(id), true);
+
+  // Once unpaused and unselected, manual retry is consumed.
+  store.reset({ retryIds: [...store.remainingRetries()] });
+  assert.equal(await store.begin('mcp', 'global', 'srv', { url: 'http://127.0.0.1' }), id);
+  assert.equal(store.remainingRetries().has(id), false);
+});
+
+test('regression(wave1): state-store deleteStateBackup corrupt-retained protection and restoreStateBackup overflow/stale journal', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'magpie-ducoro-state-wave1-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stateFile = join(dir, 'state.json');
+  const backupDir = join(dir, 'state-backups');
+  await mkdir(backupDir, { recursive: true });
+
+  await saveManagedState(stateFile, { v: 2, connection: null, mcp: {}, skills: {} });
+
+  // 1. Corrupt .meta.json blocks deleteStateBackup (corrupt-retained protection).
+  const retainedId = 'b'.repeat(64);
+  await writeFile(join(backupDir, `${retainedId}.json`), '{"v":2}');
+  await writeFile(join(backupDir, `${retainedId}.meta.json`), '{corrupt-meta');
+  await assert.rejects(
+    () => deleteStateBackup(stateFile, retainedId, retainedId),
+    err => err.httpStatus === 409 && err.publicCode === 'BACKUP_RETAINED',
+  );
+  await access(join(backupDir, `${retainedId}.json`));
+
+  // 2. Corrupt backup without retained metadata can be deleted cleanly.
+  const corruptId = 'c'.repeat(64);
+  const corruptPath = join(backupDir, `${corruptId}.json`);
+  await writeFile(corruptPath, '{not-valid-state');
+  assert.deepEqual(await deleteStateBackup(stateFile, corruptId, corruptId), { deleted: true });
+  await assert.rejects(() => access(corruptPath), { code: 'ENOENT' });
+
+  // 3. restoreStateBackup handles _journalSeq overflow and removes stale .journal.before-restore when no journal exists.
+  const overflowSnapshot = JSON.stringify({
+    v: 2,
+    _journalSeq: Number.MAX_SAFE_INTEGER,
+    connection: { slug: 'magpie' },
+    mcp: {},
+    skills: {},
+    accountConnectors: {},
+  }, null, 2) + '\n';
+  const overflowId = sha256(overflowSnapshot);
+  await writeFile(join(backupDir, `${overflowId}.json`), overflowSnapshot);
+  await rm(stateFile + '.journal', { force: true });
+  const staleJournalBackup = `${stateFile}.journal.before-restore`;
+  await writeFile(staleJournalBackup, 'stale-journal-line\n');
+
+  await restoreStateBackup(stateFile, overflowId, overflowId);
+  await assert.rejects(() => access(staleJournalBackup), { code: 'ENOENT' });
+  const restored = await readManagedState(stateFile);
+  assert.equal(restored.state._journalSeq, 0);
+  assert.deepEqual(restored.state.connection, { slug: 'magpie' });
+});
+
+test('regression(wave1): sync-lock retries EEXIST gate contention and skill-artifacts rejects symlinks and cleans 0o444 files', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'magpie-ducoro-lock-art-'));
+  t.after(async () => {
+    await chmod(dir, 0o700).catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // 1. sync-lock retries transient EEXIST on sync.lock.gate.
+  const lockDir = join(dir, 'lock-state');
+  const gateDir = join(lockDir, 'sync.lock.gate');
+  await mkdir(gateDir, { recursive: true });
+  setTimeout(() => { void rm(gateDir, { recursive: true, force: true }); }, 20);
+  const release = await acquireSyncLock(lockDir);
+  assert.equal(typeof release, 'function');
+  await access(join(lockDir, 'sync.lock'));
+  await release();
+  await assert.rejects(() => access(join(lockDir, 'sync.lock')), { code: 'ENOENT' });
+
+  // 2. skill-artifacts rejects symlinked cached directory and cleans up 0o444 files in 0o555 subdirs.
+  const srcDir = join(dir, 'src-skill');
+  await mkdir(join(srcDir, 'sub'), { recursive: true });
+  await writeFile(join(srcDir, 'SKILL.md'), '# Demo\n', { mode: 0o644 });
+  await writeFile(join(srcDir, 'sub', 'ro.txt'), 'readonly', { mode: 0o444 });
+  const bundle = await readSkillBundle(srcDir);
+
+  const cacheRoot = join(dir, 'cache');
+  const artifacts = createSkillArtifacts(cacheRoot, readSkillBundle);
+
+  // Symlinked hash parent directory is rejected.
+  const realOther = join(dir, 'other');
+  await mkdir(realOther, { recursive: true });
+  await mkdir(cacheRoot, { recursive: true });
+  await symlink(realOther, join(cacheRoot, bundle.hash));
+  await assert.rejects(
+    () => artifacts.prepare('demo', bundle),
+    err => err.message.includes('普通目录'),
+  );
+  await rm(join(cacheRoot, bundle.hash), { recursive: true, force: true });
+
+  // Symlinked cached target directory is never reused; replaced with an ordinary directory.
+  const prebuiltDir = join(dir, 'prebuilt-match');
+  await mkdir(join(prebuiltDir, 'sub'), { recursive: true });
+  await writeFile(join(prebuiltDir, 'SKILL.md'), '# Demo\n', { mode: 0o644 });
+  await writeFile(join(prebuiltDir, 'sub', 'ro.txt'), 'readonly', { mode: 0o444 });
+  await mkdir(join(cacheRoot, bundle.hash), { recursive: true });
+  await symlink(prebuiltDir, join(cacheRoot, bundle.hash, 'demo'));
+  const preparedPath = await artifacts.prepare('demo', bundle);
+  assert.equal(artifacts.metrics().reused, 0);
+  assert.equal(artifacts.metrics().prepared, 1);
+
+  // Replace an existing target containing a 0o444 file inside a 0o555 subdir without EACCES/EPERM.
+  const cacheRoot2 = join(dir, 'cache-ro');
+  const staleTarget = join(cacheRoot2, bundle.hash, 'demo');
+  await mkdir(join(staleTarget, 'sub'), { recursive: true });
+  await writeFile(join(staleTarget, 'SKILL.md'), '# Old\n', { mode: 0o444 });
+  await writeFile(join(staleTarget, 'sub', 'ro.txt'), 'old', { mode: 0o444 });
+  await chmod(join(staleTarget, 'sub'), 0o555);
+  const artifacts2 = createSkillArtifacts(cacheRoot2, readSkillBundle);
+  const replacedPath = await artifacts2.prepare('demo', bundle);
+  assert.equal(replacedPath, staleTarget);
+  assert.equal(artifacts2.metrics().prepared, 1);
+  await access(preparedPath);
+});
+
+test('regression(wave1): model-sync null defaultModel botModels, nested preference equality, and modelMigration cleanup', async () => {
+  const statuses = [];
+  const patched = [];
+  const state = { modelMigration: { slug: 'old-slug', target: 'old-m', from: ['m0'] }, operations: {} };
+  const bots = new Map([
+    ['agt-1', {
+      id: 'agt-1',
+      modelPreference: {
+        connectionSlug: DEFAULTS.connectionSlug,
+        runtime: 'pi-agent',
+        model: 'm1',
+        thinkingLevel: 'low',
+        extra: { b: 2, a: 1 },
+      },
+    }],
+    ['agt-2', {
+      id: 'agt-2',
+      modelPreference: {
+        connectionSlug: DEFAULTS.connectionSlug,
+        runtime: 'pi-agent',
+        model: 'm1',
+      },
+    }],
+  ]);
+
+  const modelSync = createModelSync({
+    operations: createOperationStore({ getState: () => state, save: async () => {} }),
+    opts: { ...DEFAULTS, syncAgentModels: true, modelScope: 'agents', botModels: { 'agt-1': 'm2' }, dryRun: false },
+    run: async args => {
+      const cmd = args.join(' ');
+      if (cmd === 'agent list') return { ok: true, json: [...bots.values()] };
+      if (cmd === 'connections list --with-status') {
+        return {
+          ok: true,
+          json: [{
+            slug: DEFAULTS.connectionSlug,
+            defaultModel: null,
+            baseUrl: 'http://127.0.0.1:1/v1',
+            models: ['m2'],
+            modelCapabilityRefs: {},
+            availableModelInfos: [{ id: 'm2', thinkingCapability: { depths: ['low', 'high'] } }],
+          }],
+        };
+      }
+      if (args[0] === 'agent' && args[1] === 'get') {
+        const current = structuredClone(bots.get(args[2]));
+        // Return nested object keys in different order to test deep equality on readback.
+        if (current.modelPreference.extra) current.modelPreference.extra = { a: 1, b: 2 };
+        return { ok: true, json: current };
+      }
+      if (args[0] === 'agent' && args[1] === 'update') {
+        const patch = JSON.parse(args[args.indexOf('--patch') + 1]);
+        patched.push({ id: args[2], patch });
+        bots.get(args[2]).modelPreference = patch.modelPreference;
+        return { ok: true, json: {} };
+      }
+      return { ok: true, json: {} };
+    },
+    getState: () => state,
+    save: async () => {},
+    requestRetry: () => { throw Error('unexpected retry'); },
+    log: () => {},
+    onStatus: (status, info) => statuses.push({ status, info }),
+  });
+
+  await modelSync.sync({
+    slug: DEFAULTS.connectionSlug,
+    defaultModel: null,
+    baseUrl: 'http://127.0.0.1:1/v1',
+    models: ['m2'],
+    modelCapabilityRefs: {},
+  });
+
+  assert.equal(state.modelMigration, undefined);
+  assert.equal(patched.length, 1);
+  assert.equal(patched[0].id, 'agt-1');
+  assert.equal(patched[0].patch.modelPreference.model, 'm2');
+  assert.deepEqual(statuses, [
+    { status: 'unknown', info: { targets: ['agt-1'], count: 1 } },
+    { status: 'configured', info: { targets: ['agt-1'], count: 1 } },
+  ]);
+
+  // Clearing state.modelMigration when !connection.
+  state.modelMigration = { slug: DEFAULTS.connectionSlug, target: 'm2', from: ['m1'] };
+  await modelSync.sync(null);
+  assert.equal(state.modelMigration, undefined);
+  assert.deepEqual(statuses.at(-1), { status: 'skipped', info: { skipReason: 'not-selected', targets: [], count: 0 } });
+});
+
+test('regression(wave1): verification out-of-sync skill, missing route.models, v1 state normalization, and missing subagent ENOENT', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'magpie-ducoro-verify-wave1-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const ducoroHome = join(dir, 'ducoro-home');
+  const sourceSkills = join(dir, 'source-skills');
+  const srcSkillDir = join(sourceSkills, 'drift-skill');
+  const installedSkillDir = join(ducoroHome, 'skills', 'global', 'drift-skill');
+  await mkdir(srcSkillDir, { recursive: true });
+  await mkdir(installedSkillDir, { recursive: true, mode: 0o700 });
+  await mkdir(join(ducoroHome, 'agents', 'agt-1', 'subagents'), { recursive: true });
+
+  await writeFile(join(srcSkillDir, 'SKILL.md'), '# V1\n', { mode: 0o644 });
+  await writeFile(join(installedSkillDir, 'SKILL.md'), '# V1\n', { mode: 0o600 });
+  const v1ManagedHash = (await skillFingerprint(srcSkillDir)).hash;
+  // Mutate source after last sync so skill source is out-of-sync with installed & state.
+  await writeFile(join(srcSkillDir, 'SKILL.md'), '# V2\n', { mode: 0o644 });
+
+  const paths = {
+    bridge: join(dir, 'bridge.json'),
+    library: join(dir, 'library.json'),
+    mcp: join(dir, 'mcp.json'),
+    skills: sourceSkills,
+    librarySkills: join(dir, 'lib-skills'),
+    instructions: join(dir, 'instructions.md'),
+    ducoroHome,
+  };
+  await writeFile(paths.bridge, JSON.stringify({
+    gateway: { url: 'http://127.0.0.1:19999', key: 'k' },
+    model: 'm1',
+    models: ['m1', 'm2'],
+  }));
+  await writeFile(paths.mcp, JSON.stringify({ mcpServers: {} }));
+  await writeFile(paths.library, JSON.stringify({
+    mcp: [],
+    skills: [{ name: 'drift-skill', agents: ['ducoro'] }],
+    subagents: [{ name: 'missing-sub', description: 'Helper', prompt: 'Help', agents: ['ducoro'] }],
+  }));
+
+  const v1McpShown = { server: { slug: 'magpie-v1-mcp', name: 'v1-mcp', transport: { type: 'http', url: 'http://127.0.0.1:19991' } } };
+  const result = await verifyConfiguration({
+    options: {
+      ...DEFAULTS,
+      syncConnection: true,
+      syncAgentModels: false,
+      syncMcp: true,
+      syncSkills: true,
+      syncInstructions: false,
+      syncSubagents: true,
+    },
+    state: {
+      connection: { slug: DEFAULTS.connectionSlug, baseUrl: 'http://127.0.0.1:19999/v1' },
+      mcp: { 'magpie-v1-mcp': 'v1-hash' },
+      skills: {
+        'drift-skill': { name: 'drift-skill', sourceName: 'drift-skill', hash: v1ManagedHash, dir: srcSkillDir },
+        'legacy-removed': 'legacy-v1-hash',
+      },
+      total: { profiles: {}, files: {} },
+    },
+    paths,
+    run: async args => {
+      const cmd = args.join(' ');
+      if (cmd === 'info') return { ok: true, json: { paths: { ducoroHome } } };
+      if (cmd === 'agent list') return { ok: true, json: [{ id: 'agt-1', modelPreference: { runtime: 'pi-agent', connectionSlug: DEFAULTS.connectionSlug, model: 'm1' } }] };
+      // route.models omitted while bridge expects ['m1', 'm2'] -> connection must fail.
+      if (cmd === 'connections list --with-status') return { ok: true, json: [{ slug: DEFAULTS.connectionSlug, defaultModel: 'm1', baseUrl: 'http://127.0.0.1:19999/v1' }] };
+      if (cmd === 'mcp list') return { ok: true, json: { servers: [] } };
+      if (cmd === 'mcp show magpie-v1-mcp') return { ok: true, json: v1McpShown };
+      if (cmd === 'skill list') return { ok: true, json: { skills: [] } };
+      if (cmd === 'skill show drift-skill') return { ok: true, json: { skill: { name: 'drift-skill', dirPath: installedSkillDir } } };
+      return { ok: true, json: {} };
+    },
+  });
+
+  assert.equal(result.rows.find(r => r.feature === 'connection').status, 'failed');
+  assert.equal(result.rows.find(r => r.feature === 'skills' && r.target === 'global/drift-skill').status, 'failed');
+  assert.equal(result.rows.find(r => r.feature === 'subagents' && r.target === 'agt-1/missing-sub').status, 'failed');
+  // Legacy v1 string entries normalized with scope: 'global' and verified absent when unrequested.
+  assert.equal(result.rows.find(r => r.feature === 'skills' && r.target === 'global/legacy-removed').status, 'verified');
+  assert.equal(result.rows.find(r => r.feature === 'mcp' && r.target === 'global/magpie-v1-mcp').status, 'failed');
+});
+
+test('regression(wave1): resource-scopes, model-capabilities, total, command-recovery, options, plan-rules, and resource-plan', async t => {
+  await globalThis.DucoroUIReady;
+  const dir = await mkdtemp(join(tmpdir(), 'magpie-ducoro-wave1-misc-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. resource-scopes: syncLibraryMcp: false & trimmed item.name matching.
+  const scopeOpts = {
+    ...DEFAULTS,
+    syncMcp: true,
+    syncLibraryMcp: false,
+    mcpScope: 'agents',
+    syncSkills: true,
+    skillsScope: 'agents',
+    targetAgents: ['agt-1'],
+    resourceAssignments: { 'agt-1': { mcp: ['nonexistent-mcp'], skills: ['clean-skill'] } },
+  };
+  const scopePlan = planResourceScopes(scopeOpts, [{ id: 'agt-1', modelPreference: { runtime: 'pi-agent', connectionSlug: DEFAULTS.connectionSlug } }]);
+  assert.deepEqual(scopePlan.mcpScopes, []);
+  assert.deepEqual(scopePlan.skillScopes, ['agt-1']);
+  assert.deepEqual(
+    findUnavailableAssignments({ mcp: [], skills: [{ name: ' clean-skill ', agents: ['ducoro'] }] }, scopeOpts, scopePlan),
+    [],
+  );
+  assert.equal(
+    scopedLibrary({ mcp: [{ name: ' spaced-mcp ' }], skills: [] }, { mcpScope: 'agents', resourceAssignments: { 'agt-1': { mcp: ['spaced-mcp'] } } }, 'mcp', 'agt-1').mcp.length,
+    1,
+  );
+
+  // 2. model-capabilities: missing manual ref warns without throwing; null override reports 'disabled'.
+  const capRes = resolveCapabilityMappings({
+    ids: ['route/missing', 'route/off'],
+    catalog: [{ provider: 'openai', id: 'gpt-4o', contextWindow: 128000 }],
+    exported: [{ id: 'route/missing' }, { id: 'route/off' }],
+    overrides: { 'route/missing': 'openai/unknown-model', 'route/off': null },
+  });
+  const missingEntry = capRes.entries.find(e => e.id === 'route/missing');
+  assert.equal(missingEntry.status, 'no-official-match');
+  assert.ok(missingEntry.warnings.includes('manual-reference-not-in-catalog'));
+  assert.equal(capRes.provenance.automatic['route/missing'], null);
+  assert.equal(capRes.refs['route/missing'], undefined);
+
+  const offEntry = capRes.entries.find(e => e.id === 'route/off');
+  assert.equal(offEntry.status, 'disabled');
+  assert.deepEqual(offEntry.warnings, []);
+  assert.equal(capRes.refs['route/off'], undefined);
+
+  // 3. total: invalid renderSubagent routes through operations (no unbounded retry); mergeInstructions rejects markers.
+  assert.throws(
+    () => mergeInstructions('', '', 'hello <!-- magpie-ducoro-total:begin --> world'),
+    err => err.failureClass === 'conflict',
+  );
+  assert.throws(
+    () => mergeInstructions('', '', 'hello <!-- magpie-ducoro-total:end --> world'),
+    err => err.failureClass === 'conflict',
+  );
+
+  const totalState = { total: { profiles: {}, files: {} }, operations: {} };
+  const ops = createOperationStore({ getState: () => totalState, save: async () => {} });
+  let totalRetries = 0;
+  const totalSync = createTotalSync({
+    operations: ops,
+    opts: { ...DEFAULTS, syncInstructions: false, syncSubagents: true, targetAgents: ['agt-1'] },
+    paths: { instructions: join(dir, 'instructions.md'), ducoroHome: dir },
+    run: async args => {
+      if (args.join(' ') === 'info') return { ok: true, json: { paths: { ducoroHome: dir } } };
+      if (args.join(' ') === 'agent list') return { ok: true, json: [{ id: 'agt-1', modelPreference: { runtime: 'pi-agent', connectionSlug: DEFAULTS.connectionSlug } }] };
+      return { ok: true, json: {} };
+    },
+    getState: () => totalState,
+    save: async () => {},
+    requestRetry: () => { totalRetries++; },
+    log: () => {},
+  });
+  const invalidSubLibrary = {
+    instructions: null,
+    subagents: [{ name: 'bad-sub', description: 'd', prompt: 'p', model: 'gpt-4o', agents: ['ducoro'] }],
+  };
+  const r1 = await totalSync(invalidSubLibrary);
+  const r2 = await totalSync(invalidSubLibrary);
+  assert.equal(r1.ok, false);
+  assert.equal(r2.ok, false);
+  assert.equal(totalRetries, 1);
+
+  // 4. command-recovery: uses ['agent', 'subagents', id] instead of ['agent', 'subagent', 'list', id].
+  const recoveryReads = [];
+  const recovered = withCommandRecovery(async args => {
+    if (args[2] === 'update') return { ok: false, outcomeUnknown: true, errorCode: 'ETIMEDOUT' };
+    recoveryReads.push(args);
+    return { ok: true, json: [] };
+  });
+  const recOut = await recovered(['agent', 'subagent', 'update', 'agt-1']);
+  assert.equal(recOut.reconciliation, 'read-back');
+  assert.deepEqual(recoveryReads, [['agent', 'subagents', 'agt-1']]);
+
+  // 5. validateOptions: rejects reserved prototype keys and invalid accountResolutions.actual.
+  const reservedOpts = JSON.parse('{"__proto__":1,"constructor":1}');
+  const reservedErrs = validateOptions(reservedOpts);
+  assert.ok(reservedErrs.some(e => e.field === 'options' && e.code === 'reserved-key'));
+
+  const badResErrs = validateOptions({
+    ...DEFAULTS,
+    accountResolutions: {
+      'agt-1': {
+        github: { mode: 'keep', revision: 'a'.repeat(64), actual: { allow: ['read'], extra: 1 } },
+      },
+    },
+  });
+  assert.ok(badResErrs.some(e => e.field === 'accountResolutions' && e.code === 'resolution-invalid'));
+
+  // 6. plan-rules.mjs & ui/plans.js: Object.hasOwn prototype-key safety and trial.planId matching.
+  const protoPlanOpts = {
+    ...DEFAULTS,
+    modelScope: 'agents',
+    botPlansCatalog: { writer: { name: 'Writer', model: 'gpt-4o' } },
+    botPlans: { 'agt-1': 'toString' },
+  };
+  assert.throws(() => PlanRules.resolve(protoPlanOpts), /Unknown Bot configuration plan/);
+  assert.throws(() => globalThis.DucoroPlans.resolve(protoPlanOpts), /Unknown Bot configuration plan/);
+  assert.deepEqual(PlanRules.source(protoPlanOpts, 'agt-1', 'model'), { type: 'global' });
+  assert.deepEqual(globalThis.DucoroPlans.source(protoPlanOpts, 'agt-1', 'model'), { type: 'global' });
+
+  const mismatchTrialOpts = {
+    ...DEFAULTS,
+    modelScope: 'agents',
+    botPlansCatalog: {
+      writer: { name: 'Writer', model: 'gpt-4o' },
+      other: { name: 'Other', model: 'claude-3' },
+    },
+    botPlans: { 'agt-1': 'writer' },
+    planTrial: { botId: 'agt-1', planId: 'other', candidate: { name: 'Trial', model: 'o3' } },
+  };
+  assert.equal(PlanRules.resolve(mismatchTrialOpts).botModels['agt-1'], 'gpt-4o');
+  assert.equal(globalThis.DucoroPlans.resolve(mismatchTrialOpts).botModels['agt-1'], 'gpt-4o');
+  assert.equal(PlanRules.source(mismatchTrialOpts, 'agt-1', 'model').trial, false);
+  assert.equal(globalThis.DucoroPlans.source(mismatchTrialOpts, 'agt-1', 'model').trial, false);
+
+  // 7. resource-plan: rejects non-plain def.env and def.headers.
+  assert.equal(mapServer('bad-env', { command: 'node', env: ['A=1'] }, 'magpie-'), null);
+  assert.equal(mapServer('bad-hdr', { type: 'http', url: 'http://127.0.0.1:9', headers: ['Authorization'] }, 'magpie-'), null);
+  const badPlan = desiredResources({
+    library: {
+      mcp: [
+        { name: 'bad-env', command: 'node', env: ['A=1'], agents: ['ducoro'] },
+        { name: 'bad-hdr', transport: 'http', url: 'http://127.0.0.1:9', headers: 'Authorization: x', agents: ['ducoro'] },
+      ],
+      skills: [],
+    },
+    options: DEFAULTS,
+    scopes: { mcpScopes: ['global'], skillScopes: [] },
+    exported: { mcpServers: {} },
+    exportReadable: true,
+    state: {},
+    env: {},
+  });
+  assert.equal(badPlan.mcp.get('global').get('bad-env').reason, 'definition-unmappable');
+  assert.equal(badPlan.mcp.get('global').get('bad-hdr').reason, 'definition-unmappable');
 });

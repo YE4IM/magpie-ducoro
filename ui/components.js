@@ -18,7 +18,10 @@
     for (let p = node.parentElement; p; p = p.parentElement) {
       if (p.tagName === "DETAILS") p.open = true;
     }
-    node.tabIndex = -1;
+    if (!node.matches("input, select, textarea, button, a[href], summary, [tabindex]")) {
+      node.tabIndex = -1;
+      node.addEventListener("blur", () => node.removeAttribute("tabindex"), { once: true });
+    }
     node.scrollIntoView({
       block: "center",
       behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
@@ -31,28 +34,45 @@
   function fieldError(input, text) {
     input.setAttribute("aria-invalid", "true");
     let error = document.getElementById(input.dataset.errorId);
+    const isNew = !error;
     if (!error) {
       error = make("p", undefined, "field-error");
       error.id = `field-error-${++sequence}`;
       error.setAttribute("role", "alert");
       input.after(error);
       input.dataset.errorId = error.id;
-      input.setAttribute("aria-describedby", error.id);
+      const describedBy = (input.getAttribute("aria-describedby") ?? "")
+        .split(/\s+/)
+        .filter(Boolean);
+      if (!describedBy.includes(error.id)) describedBy.push(error.id);
+      input.setAttribute("aria-describedby", describedBy.join(" "));
     }
     DucoroI18n.setText(error, text);
-    input.addEventListener(
-      "input",
-      () => {
-        input.removeAttribute("aria-invalid");
-        error.remove();
-      },
-      { once: true },
-    );
+    if (isNew) {
+      input.addEventListener(
+        "input",
+        () => {
+          input.removeAttribute("aria-invalid");
+          const errorId = input.dataset.errorId;
+          delete input.dataset.errorId;
+          if (errorId) {
+            const remaining = (input.getAttribute("aria-describedby") ?? "")
+              .split(/\s+/)
+              .filter((token) => token && token !== errorId);
+            if (remaining.length) input.setAttribute("aria-describedby", remaining.join(" "));
+            else input.removeAttribute("aria-describedby");
+          }
+          error.remove();
+        },
+        { once: true },
+      );
+    }
     reveal(input);
   }
 
   function searchable(list, title) {
     const bar = make("div", undefined, "resource-search");
+    bar.dataset.localControls = "true";
     const search = make("input");
     const onlyLabel = make("label", undefined, "choice");
     const only = make("input");

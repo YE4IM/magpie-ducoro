@@ -3,7 +3,12 @@ const { t } = globalThis.DucoroI18n;
 (async () => {
   // Use the browser locale until the host supplies its own language.
   DucoroI18n.applyDocument(navigator.language);
+  const retry = document.getElementById('launch-retry');
+  let opening = false;
   const open = async () => {
+    if (opening) return;
+    opening = true;
+    retry.disabled = true;
     try {
       DucoroI18n.setText(document.getElementById("launch-state"),t("正在连接 Magpie 页面接口…"));
       const theme = await Promise.race([magpie.ready,new Promise((_,reject)=>setTimeout(()=>reject(Error(t("连接超时"))),10000))])
@@ -11,14 +16,25 @@ const { t } = globalThis.DucoroI18n;
       DucoroI18n.setText(document.getElementById("launch-state"),t("正在读取插件配置并打开控制台…"));
       const options = await magpie.options.get() ?? {}
       const port = Number(options.servicePort) || 3487
-      location.replace(magpie.service ? new URL(magpie.service, location.href).href : `http://127.0.0.1:${port}/`)
+      let target = `http://127.0.0.1:${port}/`;
+      if (magpie.service) {
+        const resolved = new URL(magpie.service, location.href);
+        if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+          throw Error('Invalid service URL protocol');
+        }
+        target = resolved.href;
+      }
+      location.replace(target);
     } catch {
       DucoroI18n.applyDocument(document.documentElement.lang)
       DucoroI18n.setText(document.getElementById('launch-state'), t('Ducoro 页面未就绪，请重新打开。'))
-      document.getElementById('launch-retry').hidden = false
+      retry.hidden = false
+      retry.disabled = false
+    } finally {
+      opening = false;
     }
   }
-  document.getElementById('launch-retry').addEventListener('click',open)
+  retry.addEventListener('click',open)
   await open()
 })()
 

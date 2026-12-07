@@ -38,6 +38,7 @@
   const card = label => {
     const node = el('details');
     node.className = 'card bot-inspector';
+    node.dataset.localControls = 'true';
     node.append(el('summary', t(label)));
     root.append(node);
     return node;
@@ -49,14 +50,20 @@
   const runtime = evidence => evidence?.runtimeLoaded === 'confirmed' ? t('已确认') : t('待核实');
   const errorText = error => t(error.localizedMessage ?? error.message);
   const jump = (id, kind) => button('前往设置', () => DucoroResources.focusBot(id, undefined, kind));
-  let reading;
+  let reading, readingEpoch = 0, inspectionEpoch = 0;
 
   function readInspection() {
-    reading ??= ducoroApi('bot-inspection').finally(() => { reading = null; });
+    if (!reading || readingEpoch !== inspectionEpoch) {
+      readingEpoch = inspectionEpoch;
+      const promise = ducoroApi('bot-inspection').finally(() => {
+        if (reading === promise) reading = null;
+      });
+      reading = promise;
+    }
     return reading;
   }
-  async function verify() {
-    const result = await DucoroVerificationTracker.track({ api: ducoroApi, onUpdate() {} });
+  async function verify(signal) {
+    const result = await DucoroVerificationTracker.track({ api: ducoroApi, onUpdate() {}, signal });
     if (result.error) throw DucoroI18n.error(result.errorMessage ?? result.error);
     return result;
   }
@@ -72,7 +79,7 @@
   setAttribute(botSearch, 'aria-label', t('按名称或 ID 筛选 Bot'));
   setAttribute(botSearch, 'placeholder', t('筛选 Bot'));
   const reverseInfo = status(), matches = el('ul');
-  let inspection, reverseBusy = false;
+  let inspection, reverseBusy = false, reverseGeneration = 0, reverseController = null;
   function renderMatches() {
     const name = resourcePicker.value;
     const query = botSearch.value.trim().toLowerCase();
@@ -99,19 +106,31 @@
     renderMatches();
   }
   async function loadReverse(withVerification = false) {
-    if (reverseBusy) return;
+    reverseController?.abort();
+    const controller = new AbortController();
+    reverseController = controller;
+    const generation = ++reverseGeneration;
+    const epoch = inspectionEpoch;
     reverseBusy = true;
     setText(reverseInfo, t(withVerification ? '正在读回核验配置…' : '正在读取资源分配…'));
     try {
-      if (withVerification) await verify();
-      inspection = await readInspection();
+      if (withVerification) await verify(controller.signal);
+      const nextInspection = await readInspection();
+      if (generation !== reverseGeneration || epoch !== inspectionEpoch || controller.signal.aborted) return;
+      inspection = nextInspection;
       reverseBusy = false;
       updateResourcePicker();
     } catch (error) {
+      if (controller.signal.aborted || error?.name === 'AbortError' || generation !== reverseGeneration || epoch !== inspectionEpoch) return;
       inspection = null;
       updateResourcePicker();
       setText(reverseInfo, errorText(error));
-    } finally { reverseBusy = false; }
+    } finally {
+      if (generation === reverseGeneration) {
+        reverseBusy = false;
+        if (reverseController === controller) reverseController = null;
+      }
+    }
   }
   kindPicker.onchange = updateResourcePicker;
   document.addEventListener('ducoro-language', () => {
@@ -125,7 +144,7 @@
   const compare = card('对比两个 Bot');
   const leftPick = select('第一个 Bot'), rightPick = select('第二个 Bot');
   const compareInfo = status(), output = el('div');
-  let comparing = false;
+  let comparing = false, compareGeneration = 0, compareController = null;
   function updateBotChoices() {
     const list = DucoroResources.bots.map(bot => [bot.id, t`${bot.name} · ${bot.id}`]);
     options(leftPick, list, list[0]?.[0]);
@@ -170,21 +189,26 @@
     return rows;
   }
   async function runComparison(withVerification = false) {
-    if (comparing) return;
     const ids = [leftPick.value, rightPick.value];
     if (!ids.every(Boolean) || ids[0] === ids[1]) {
       setText(compareInfo, t('请选择两个不同的 Bot。'));
       return;
     }
+    compareController?.abort();
+    const controller = new AbortController();
+    compareController = controller;
+    const generation = ++compareGeneration;
+    const epoch = inspectionEpoch;
     comparing = true;
     output.replaceChildren();
     setText(compareInfo, t(withVerification ? '正在读回核验配置…' : '正在读取两台 Bot 的配置…'));
     try {
-      if (withVerification) await verify();
+      if (withVerification) await verify(controller.signal);
       const [data, ...equipment] = await Promise.all([readInspection(), ...ids.map(id =>
-        ducoroApi('equipment?id=' + encodeURIComponent(id)).then(rows => Array.isArray(rows) && rows.every(row =>
+        ducoroApi('equipment?id=' + encodeURIComponent(id), undefined, { signal: controller.signal }).then(rows => Array.isArray(rows) && rows.every(row =>
           typeof row.slug === 'string' && [row.allow, row.deny].every(tools => Array.isArray(tools) && tools.every(tool => typeof tool === 'string'))) ? rows : null).catch(() => null),
       )]);
+      if (generation !== compareGeneration || epoch !== inspectionEpoch || controller.signal.aborted) return;
       if (ids[0] !== leftPick.value || ids[1] !== rightPick.value) return;
       const bots = ids.map(id => data.bots.find(bot => bot.id === id));
       if (!bots.every(Boolean)) throw DucoroI18n.error(t('所选 Bot 已不在列表中，请刷新后重选。'));
@@ -208,10 +232,20 @@
         section.append(el('h3', title), pair);
         output.append(section);
       }
-    } catch (error) { setText(compareInfo, errorText(error)); }
-    finally { comparing = false; }
+    } catch (error) {
+      if (controller.signal.aborted || error?.name === 'AbortError' || generation !== compareGeneration || epoch !== inspectionEpoch) return;
+      setText(compareInfo, errorText(error));
+    } finally {
+      if (generation === compareGeneration) {
+        comparing = false;
+        if (compareController === controller) compareController = null;
+      }
+    }
   }
   for (const picker of [leftPick, rightPick]) picker.onchange = () => {
+    compareController?.abort();
+    ++compareGeneration;
+    comparing = false;
     output.replaceChildren();
     setText(compareInfo, t('选择完成后点击「比较」。'));
   };
@@ -221,13 +255,16 @@
 
   const trialCard = card('方案试用');
   const trialInfo = status(), trialResults = el('div');
-  let trialKey, trialBusy = false;
+  let trialKey, trialBusy = false, trialGeneration = 0, trialController = null;
   function updateTrial() {
     const saved = DucoroWorkspace.saved();
     const trial = saved?.planTrial;
     const key = JSON.stringify(trial ?? null);
     trialCard.hidden = !trial;
     if (key !== trialKey) {
+      trialController?.abort();
+      ++trialGeneration;
+      trialBusy = false;
       trialKey = key;
       trialResults.replaceChildren();
       if (trial) {
@@ -252,16 +289,20 @@
     } catch (error) { setText(trialInfo, errorText(error)); }
   };
   async function verifyTrial() {
-    if (trialBusy) return;
     const saved = DucoroWorkspace.saved();
     const trial = saved?.planTrial;
     if (!trial) return;
+    trialController?.abort();
+    const controller = new AbortController();
+    trialController = controller;
+    const generation = ++trialGeneration;
+    const epoch = inspectionEpoch;
     const key = trialKey;
     trialBusy = true;
     trialResults.replaceChildren(el('p', t('正在读取并核验试用配置…')));
     try {
-      const result = await verify();
-      if (key !== trialKey) return;
+      const result = await verify(controller.signal);
+      if (generation !== trialGeneration || epoch !== inspectionEpoch || controller.signal.aborted || key !== trialKey) return;
       const formal = saved.botPlansCatalog[trial.planId];
       const kinds = ['model', 'mcp', 'skills', 'instructions'].filter(kind =>
         JSON.stringify(formal[kind]) !== JSON.stringify(trial.candidate[kind]));
@@ -274,8 +315,14 @@
       if (!rows.length) trialResults.append(el('p', t('本次未取得试用 Bot 的写入或读回证据。')));
       trialResults.append(el('p', t('请在 Ducoro 打开此 Bot 的新会话，确认本次试用的改动已加载。')));
     } catch (error) {
+      if (controller.signal.aborted || error?.name === 'AbortError' || generation !== trialGeneration || epoch !== inspectionEpoch) return;
       if (key === trialKey) trialResults.replaceChildren(el('p', errorText(error)));
-    } finally { trialBusy = false; }
+    } finally {
+      if (generation === trialGeneration) {
+        trialBusy = false;
+        if (trialController === controller) trialController = null;
+      }
+    }
   }
   trialCard.append(trialInfo, trialResults, controls(
     button('核验试用 Bot', verifyTrial),
@@ -283,6 +330,20 @@
     button('结束试用并恢复原方案', () => finish(false)),
   ));
   document.addEventListener('ducoro-configuration-saved', () => {
+    ++inspectionEpoch;
+    ++reverseGeneration;
+    ++compareGeneration;
+    ++trialGeneration;
+    reverseController?.abort();
+    compareController?.abort();
+    trialController?.abort();
+    reverseController = null;
+    compareController = null;
+    trialController = null;
+    reverseBusy = false;
+    comparing = false;
+    trialBusy = false;
+    reading = null;
     inspection = null;
     matches.replaceChildren();
     output.replaceChildren();

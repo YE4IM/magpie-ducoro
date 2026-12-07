@@ -159,6 +159,7 @@
   async function show(options, { save = false, resume = false, trial = null } = {}) {
     const controller = new AbortController();
     const waiting = el("dialog", undefined, "preview-dialog");
+    waiting.dataset.localControls = "true";
     const cancelWait = el("button", t("取消等待"), "secondary");
     cancelWait.type = "button";
     cancelWait.onclick = () => {
@@ -176,7 +177,11 @@
 
     let data;
     try {
-      data = await ducoroApi("preview", options, { signal: controller.signal });
+      const inventoryToken = globalThis.DucoroResources?.getInventoryToken?.();
+      data = await ducoroApi("preview", options, {
+        signal: controller.signal,
+        ...(inventoryToken ? { headers: { "x-ducoro-inventory": inventoryToken } } : {}),
+      });
     } catch (error) {
       if (controller.signal.aborted) return false;
       throw error;
@@ -188,6 +193,7 @@
 
     return new Promise((resolve) => {
       const dialog = el("dialog", undefined, "preview-dialog");
+      dialog.dataset.localControls = "true";
       dialog.setAttribute("aria-labelledby", "preview-title");
       const title = el("h2", save ? t("保存前预览") : t("逐 Bot 变更预览"));
       title.id = "preview-title";
@@ -339,7 +345,13 @@
       const footer = el("footer", undefined, "button-group");
       const cancel = el("button", save ? t("返回修改") : t("关闭"), "secondary");
       cancel.type = "button";
-      cancel.addEventListener("click", () => dialog.close());
+      let submitting = false;
+      dialog.addEventListener("cancel", (event) => {
+        if (submitting) event.preventDefault();
+      });
+      cancel.addEventListener("click", () => {
+        if (!submitting) dialog.close();
+      });
       footer.append(cancel);
       if (save || resume) {
         const confirm = el(
@@ -351,14 +363,19 @@
         confirm.disabled = Boolean(data.blocked) || (resume && !data.resumeToken);
         confirm.addEventListener("click", async () => {
           if (resume) {
+            submitting = true;
             confirm.disabled = true;
+            cancel.disabled = true;
             try {
               await ducoroApi("resume-reviewed", { token: data.resumeToken });
             } catch (error) {
               body.prepend(el("p", t(error.localizedMessage ?? error.message), "notice error"));
+              submitting = false;
               confirm.disabled = false;
+              cancel.disabled = false;
               return;
             }
+            submitting = false;
           }
           dialog.close("save");
         });

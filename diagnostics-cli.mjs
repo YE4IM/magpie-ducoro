@@ -35,23 +35,34 @@ export async function checkDaemon({ cli = 'ducoro-cli', timeoutMs = 5000, langua
   const t = translator(language);
   return new Promise(resolve => {
     let settled = false
+    let exited = false
+    let killed = false
     let stdout = ''
     let stdoutBytes = 0
     const decoder = new StringDecoder('utf8')
-    const finish = value => { if (!settled) { settled = true; clearTimeout(timer); resolve(value) } }
     let child
     let timer
-    try { child = spawn(cli, ['info', '--json'], { stdio: ['ignore', 'pipe', 'ignore'] }) }
+    const finish = value => { if (!settled) { settled = true; clearTimeout(timer); child?.stdout?.destroy(); resolve(value) } }
+    const killChild = () => {
+      if (killed || exited || !child || child.exitCode !== null || child.signalCode !== null) return
+      killed = true
+      try { child.kill('SIGKILL') } catch {}
+    }
+    try { child = spawn(cli, ['info', '--json'], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }) }
     catch { finish({ status: 'unavailable', code: 'cli-unavailable', nextAction: t('确认 Ducoro CLI 已安装且命令路径可用。') }); return }
-    timer = setTimeout(() => { child.kill('SIGKILL'); finish({ status: 'unavailable', code: 'daemon-timeout', nextAction: t('确认 Ducoro 正在运行，然后重新检查。') }) }, timeoutMs)
+    timer = setTimeout(() => { killChild(); finish({ status: 'unavailable', code: 'daemon-timeout', nextAction: t('确认 Ducoro 正在运行，然后重新检查。') }) }, timeoutMs)
     child.stdout.on('data', chunk => {
+      if (settled) return
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-      if (stdoutBytes + buf.length > 2 * 1024 * 1024) { child.kill('SIGKILL'); finish({ status: 'unavailable', code: 'daemon-invalid', nextAction: t('Ducoro 返回了无法识别的状态，请检查 CLI 版本。') }); return }
+      if (stdoutBytes + buf.length > 2 * 1024 * 1024) { killChild(); finish({ status: 'unavailable', code: 'daemon-invalid', nextAction: t('Ducoro 返回了无法识别的状态，请检查 CLI 版本。') }); return }
       stdoutBytes += buf.length
       stdout += decoder.write(buf)
     })
-    child.on('error', () => finish({ status: 'unavailable', code: 'cli-unavailable', nextAction: t('确认 Ducoro CLI 已安装且命令路径可用。') }))
+    child.on('exit', () => { exited = true })
+    child.on('error', () => { exited = true; finish({ status: 'unavailable', code: 'cli-unavailable', nextAction: t('确认 Ducoro CLI 已安装且命令路径可用。') }) })
     child.on('close', code => {
+      exited = true
+      if (settled) return
       stdout += decoder.end()
       let value
       try { value = JSON.parse(stdout) } catch {}
@@ -62,14 +73,27 @@ export async function checkDaemon({ cli = 'ducoro-cli', timeoutMs = 5000, langua
 }
 
 export async function main(args = process.argv.slice(2), { output = text => process.stdout.write(text), errorOutput = text => process.stderr.write(text) } = {}) {
-  const languageIndex = args.lastIndexOf('--lang');
-  const language = languageIndex < 0 ? 'en' : args[languageIndex + 1];
+  let language = 'en';
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--state-dir' || arg === '--cli' || arg === '--port') { i++; continue; }
+    if (arg === '--lang') {
+      if (i + 1 >= args.length || args[i + 1].startsWith('--')) {
+        errorOutput('Invalid language / 语言无效: --lang en|zh\n');
+        return 2;
+      }
+      language = args[++i];
+    } else if (arg.startsWith('--lang=')) {
+      language = arg.slice(7);
+    }
+  }
   if (!['en', 'zh'].includes(language)) { errorOutput('Invalid language / 语言无效: --lang en|zh\n'); return 2; }
   const t = translator(language);
   let json = false, doctor = false, port = 3487, stateDir = defaultStateDir(), cli = 'ducoro-cli'
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]
     if (arg === '--lang') { i++; continue; }
+    if (arg.startsWith('--lang=')) continue;
     if (arg === '--help' || arg === '-h') {
       output(language === 'zh' ? '用法：node diagnostics-cli.mjs [--lang en|zh] [--json] [--state-dir <directory>] [--port <port>] [--doctor] [--cli <path>]\n只读实时报告；--doctor 仅检查后台状态，不写入配置。\n' : 'Usage: node diagnostics-cli.mjs [--lang en|zh] [--json] [--state-dir <directory>] [--port <port>] [--doctor] [--cli <path>]\nRead-only live report. --doctor checks daemon status without changing configuration.\n')
       return 0

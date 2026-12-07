@@ -14,6 +14,7 @@
   function mount({ card, el, button, actions }) {
     const { t, statusLabel, featureLabel } = DucoroI18n;
     const root = card('diagnostics', t('任务中心'));
+    root.dataset.localControls = 'true';
     const box = el('div');
     const filter = el('select');
     DucoroI18n.setAttribute(filter, 'aria-label', t('筛选任务'));
@@ -54,11 +55,16 @@
           el('p', t`${featureLabel(feature)} · ${row.target} / ${row.resource} · ${row.paused ? t('已暂停') : statusLabel(row.status)}`),
           el('p', t`尝试次数：${row.attempts} · 更新时间：${DucoroI18n.dateTime(row.updatedAt)}`),
         );
-        if (row.failureClass) item.append(el('p', t(failureLabels[row.failureClass])));
+        if (row.failureClass) {
+          const label = Object.hasOwn(failureLabels, row.failureClass) ? failureLabels[row.failureClass] : failureLabels.unknown;
+          item.append(el('p', t(label)));
+        }
         if (row.advice) item.append(el('p', t(row.advice)));
         if (row.nextRetryAt && !row.paused) item.append(el('p', t`最早自动重试：${DucoroI18n.dateTime(row.nextRetryAt)}`));
-        if (row.status !== 'completed') {
-          const controls = [[t('重试此项'), 'retry'], [row.paused ? t('恢复此项') : t('暂停此项'), row.paused ? 'resume' : 'pause']];
+        const controls = row.status !== 'completed'
+          ? [[t('重试此项'), 'retry'], [row.paused ? t('恢复此项') : t('暂停此项'), row.paused ? 'resume' : 'pause']]
+          : [];
+        if (controls.length) {
           item.append(actions(...controls.map(([label, action]) => button(label, async () => {
             await ducoroApi('operations', { id: row.id, action });
             if (action !== 'pause') burstUntil = Date.now() + 15000;
@@ -67,8 +73,32 @@
         }
         const old = oldRows.get(row.id);
         if (old && old.textContent !== item.textContent) {
-          if (activeId === row.id) signature = null;
-          else old.replaceChildren(...item.childNodes);
+          if (activeId === row.id) {
+            const oldActions = old.querySelector('.action-row');
+            const newActions = item.querySelector('.action-row');
+            if (oldActions && newActions) {
+              const oldButtons = [...oldActions.querySelectorAll('button')];
+              const newButtons = [...newActions.querySelectorAll('button')];
+              if (oldButtons.length === controls.length && newButtons.length === controls.length) {
+                for (let i = 0; i < oldButtons.length; i++) {
+                  DucoroI18n.setText(oldButtons[i], controls[i][0]);
+                  oldButtons[i].onclick = newButtons[i].onclick;
+                }
+                for (const child of [...old.childNodes]) {
+                  if (child !== oldActions) child.remove();
+                }
+                for (const child of [...item.childNodes]) {
+                  if (child !== newActions) old.insertBefore(child, oldActions);
+                }
+              } else {
+                old.replaceChildren(...item.childNodes);
+              }
+            } else {
+              old.replaceChildren(...item.childNodes);
+            }
+          } else {
+            old.replaceChildren(...item.childNodes);
+          }
         }
         box.append(old ?? item);
       }

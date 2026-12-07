@@ -17,6 +17,9 @@ const SWITCHES = [
 const DEFAULT_OPTIONS = structuredClone(globalThis.DucoroDefaultOptions);
 const EDITABLE_KEYS = Object.keys(DEFAULT_OPTIONS)
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value)
+const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+const nonempty = value => typeof value === 'string' && value.trim().length > 0 && !/[\r\n\0]/.test(value)
+const names = value => Array.isArray(value) && value.every(item => nonempty(item) && item.trim() === item) && new Set(value).size === value.length
 const botId = value => typeof value === 'string' && /^agt-[a-zA-Z0-9-]+$/.test(value)
 const splitList = value => [...new Set(String(value).split(/[,\r\n]/).map(s => s.trim()).filter(Boolean))]
 const coordinate = value => typeof value === 'string' && /^[^\s,=]+\/[^\s,=]+$/.test(value)
@@ -37,23 +40,20 @@ function validateFields(value) {
   if (!['global', 'agents'].includes(value.modelScope) || !isRecord(value.botModels) || !isRecord(value.accountConnectors)) throw DucoroI18n.error(t('模型或连接器分配格式无效。'))
   if (!['global', 'agents'].includes(value.mcpScope)) throw fieldError(t('请选择有效的 连接器 作用域。'), 'mcpScope')
   if (!['global', 'agents'].includes(value.skillsScope) && !botId(value.skillsScope)) throw fieldError(t('技能作用域需要一个有效的 Bot ID。'), 'skillsScope')
-  for (const key of ['targetAgents', 'subagentNames', 'officialProviders']) {
-    if (!Array.isArray(value[key]) || !value[key].every(x => typeof x === 'string' && x.trim() && !/[\r\n,]/.test(x))) throw fieldError(t`${key} 需要名称列表。`, key)
-    if (value[key].length > 256) throw fieldError(t('单个列表最多支持 256 项。'), key)
+  if (!Array.isArray(value.targetAgents) || !value.targetAgents.every(botId) || new Set(value.targetAgents).size !== value.targetAgents.length) throw fieldError(t('目标 Bot ID 格式应为 agt-…，请从 Ducoro 复制。'), 'targetAgents')
+  for (const key of ['subagentNames', 'officialProviders']) {
+    if (!names(value[key])) throw fieldError(t`${key} 需要名称列表。`, key)
   }
-  if (!value.targetAgents.every(botId)) throw fieldError(t('目标 Bot ID 格式应为 agt-…，请从 Ducoro 复制。'), 'targetAgents')
-  if (!value.subagentNames.every(s => /^[a-z0-9][a-z0-9-]{1,49}$/.test(s) && !['default', 'main'].includes(s))) throw fieldError(t('子代理名称需要 2–50 个小写字母、数字或短横线，不能使用 default 或 main。'), 'subagentNames')
-  if (!value.officialProviders.every(s => /^[a-z0-9][a-z0-9._-]*$/.test(s))) throw fieldError(t('官方供应商应使用目录 ID，例如 zai 或 kimi-coding。'), 'officialProviders')
   if (!isRecord(value.modelCapabilityRefs)) throw fieldError(t('模型能力参考需要映射对象。'), 'references')
   for (const [route, ref] of Object.entries(value.modelCapabilityRefs)) {
-    if (!coordinate(route) || (ref !== null && !coordinate(ref))) throw fieldError(t('模型映射请填写完整的 供应商/模型 或 group/组名；禁用映射时勾选「禁用自动映射」。'), 'references')
+    if (!nonempty(route) || /[,=\s]/.test(route) || RESERVED_KEYS.has(route) || (ref !== null && (!nonempty(ref) || !coordinate(ref)))) throw fieldError(t('模型映射请填写完整的 供应商/模型 或 group/组名；禁用映射时勾选「禁用自动映射」。'), 'references')
   }
   if (!isRecord(value.resourceAssignments)) throw DucoroI18n.error(t('Bot 资源分配需要对象。'))
   for (const [id, assignment] of Object.entries(value.resourceAssignments)) {
     if (!botId(id)) throw DucoroI18n.error(t('资源分配中的 Bot ID 格式应为 agt-…。'))
     if (!isRecord(assignment) || Object.keys(assignment).some(k => !['mcp', 'skills'].includes(k))) throw DucoroI18n.error(t('Bot 资源分配仅支持 连接器 和技能。'))
     for (const key of ['mcp', 'skills']) if (Object.hasOwn(assignment, key)) {
-      if (!Array.isArray(assignment[key]) || assignment[key].length > 256 || !assignment[key].every(s => typeof s === 'string' && s.trim() && !/[,\r\n]/.test(s))) throw DucoroI18n.error(t('自定义资源请填写资源库名称列表，留空代表不分配。'))
+      if (!names(assignment[key])) throw DucoroI18n.error(t('自定义资源请填写资源库名称列表，留空代表不分配。'))
     }
   }
   return value

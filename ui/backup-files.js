@@ -36,27 +36,44 @@
     const createName = el("input");
     DucoroI18n.setAttribute(createName, "placeholder", t("新备份名称（可选）"));
     DucoroI18n.setAttribute(createName, "aria-label", t("新备份名称"));
+    toolbar.dataset.localControls = "true";
     toolbar.prepend(createName, create);
     toolbar.append(openDirectory, upload, clear, input);
 
     const api = (action, body) => ducoroApi(`backup-files/${kind}/${action}`, body);
     const busy = (value) => {
-      create.disabled = upload.disabled = clear.disabled = value;
+      const globalBusy = document.body.dataset.busy === "true";
+      for (const btn of [create, upload, clear]) {
+        if (value) btn.dataset.independentBusy = "true";
+        else delete btn.dataset.independentBusy;
+        btn.disabled = value || globalBusy;
+      }
     };
     const notice = (value) => setText(messageBox, value);
 
     create.onclick = async () => {
       busy(true);
-      create.disabled = true;
       try {
         const result = await api("create", {});
         const created = result.backup ?? result.checkpoint ?? result;
         if (created?.id && createName.value.trim()) {
+          let existing = created;
+          if (
+            (typeof existing.note !== "string" || typeof existing.retained !== "boolean") &&
+            kind === "state"
+          ) {
+            try {
+              const listing = await ducoroApi("state-backups");
+              existing = listing?.backups?.find((b) => b.id === created.id) ?? created;
+            } catch {
+              existing = created;
+            }
+          }
           await ducoroApi(`backup-files/${kind}/metadata`, {
             id: created.id,
             name: createName.value.trim(),
-            note: "",
-            retained: false,
+            note: typeof existing?.note === "string" ? existing.note : "",
+            retained: typeof existing?.retained === "boolean" ? existing.retained : false,
           });
         }
         createName.value = "";
@@ -73,19 +90,20 @@
         notice(t(error.localizedMessage ?? error.message));
       } finally {
         busy(false);
-        create.disabled = false;
       }
     };
 
     openDirectory.onclick = async () => {
       openDirectory.disabled = true;
+      openDirectory.dataset.independentBusy = "true";
       try {
         await api("open-directory", {});
         notice(t("已请求在文件管理器中打开备份目录。"));
       } catch (error) {
         notice(t(error.localizedMessage ?? error.message));
       } finally {
-        openDirectory.disabled = false;
+        delete openDirectory.dataset.independentBusy;
+        openDirectory.disabled = document.body.dataset.busy === "true";
       }
     };
 
@@ -100,15 +118,19 @@
       cancel.className = "secondary";
       confirm.className = danger ? "primary danger" : "primary";
       let committing = false;
-      cancel.onclick = () => dialog.close();
+      cancel.onclick = () => {
+        if (!committing) dialog.close();
+      };
       dialog.addEventListener("cancel", (event) => {
         if (committing) event.preventDefault();
       });
       confirm.onclick = async () => {
         committing = true;
         confirm.disabled = cancel.disabled = true;
+        confirm.dataset.independentBusy = cancel.dataset.independentBusy = "true";
         try {
           const result = await work();
+          committing = false;
           dialog.close();
           notice(success(result));
           try {
@@ -119,7 +141,9 @@
         } catch (error) {
           setText(status, t(error.localizedMessage ?? error.message));
           committing = false;
-          confirm.disabled = cancel.disabled = false;
+          delete confirm.dataset.independentBusy;
+          delete cancel.dataset.independentBusy;
+          confirm.disabled = cancel.disabled = document.body.dataset.busy === "true";
         }
       };
       dialog.append(el("h2", title), ...description, status, actions(cancel, confirm));
@@ -215,6 +239,7 @@
     const retain = el("input");
     const status = el("p");
     box.className = "backup-details";
+    box.dataset.localControls = "true";
     box.append(el("summary", t("名称、备注与导出")));
     retain.type = "checkbox";
     retain.checked = Boolean(backup.retained);
@@ -236,6 +261,7 @@
     save.className = download.className = "secondary";
     save.onclick = async () => {
       save.disabled = true;
+      save.dataset.independentBusy = "true";
       try {
         await ducoroApi(`backup-files/${kind}/metadata`, {
           id: backup.id,
@@ -245,13 +271,15 @@
         });
         await refresh();
       } catch (e) {
-        setText(status, e.message);
+        setText(status, t(e.localizedMessage ?? e.message));
       } finally {
-        save.disabled = false;
+        delete save.dataset.independentBusy;
+        save.disabled = document.body.dataset.busy === "true";
       }
     };
     download.onclick = async () => {
       download.disabled = true;
+      download.dataset.independentBusy = "true";
       try {
         const result = await ducoroApi(`backup-files/${kind}/export`, { id: backup.id });
         const url = URL.createObjectURL(new Blob([result.content], { type: "application/json" }));
@@ -263,9 +291,10 @@
         link.remove();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       } catch (e) {
-        setText(status, e.message);
+        setText(status, t(e.localizedMessage ?? e.message));
       } finally {
-        download.disabled = false;
+        delete download.dataset.independentBusy;
+        download.disabled = document.body.dataset.busy === "true";
       }
     };
     box.append(actions(save, download), status);

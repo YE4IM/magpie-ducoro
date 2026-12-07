@@ -1,24 +1,36 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { _internal } from '../bridge.mjs';
 import { DEFAULTS } from '../lib/defaults.mjs';
+import { setOperationControl } from '../lib/operation-controls.mjs';
 import { readManagedState, saveManagedState } from '../lib/state-store.mjs';
+import { syncResources } from '../lib/sync-resources.mjs';
+import { stableRevision } from '../lib/utils.mjs';
+import { sourceFingerprint } from '../lib/watch-fallback.mjs';
 
 const { createEngine } = _internal;
 
 function fakeCli() {
   const directory = process.env.TEST_DUCORO_FIXTURE;
   const file = directory + '/cli-state.json';
+  const behaviorFile = directory + '/cli-behavior.json';
   const state = JSON.parse(readFileSync(file, 'utf8'));
+  let behavior = {};
+  try { behavior = JSON.parse(readFileSync(behaviorFile, 'utf8')); } catch {}
   const args = process.argv.slice(2, -1);
   appendFileSync(directory + '/cli-commands.jsonl', JSON.stringify(args) + '\n');
   const option = name => args[args.indexOf(name) + 1];
   const respond = value => process.stdout.write(JSON.stringify(value));
+  const failWith = (code, message) => {
+    respond({ error: { code, message } });
+    process.exit(1);
+  };
   const save = () => writeFileSync(file, JSON.stringify(state));
+  const saveBehavior = () => writeFileSync(behaviorFile, JSON.stringify(behavior));
 
   if (args.includes('--help')) return respond({});
   if (args[0] === 'info') return respond({ paths: { ducoroHome: state.ducoroHome } });
@@ -28,7 +40,33 @@ function fakeCli() {
     if (args[1] === 'list') return respond(state.route ? [state.route] : []);
     if (args[1] === 'catalog') return respond([]);
   }
-  if (args[0] === 'mcp' && args[1] === 'catalog') return respond([]);
+  if (args[0] === 'mcp' && args[1] === 'catalog') {
+    const slug = args[3];
+    const entry = slug ? behavior.accountCatalog?.[slug] : null;
+    if (args[2] === 'status' && entry) return respond({ status: entry.status });
+    if (args[2] === 'tools' && entry) return respond({ tools: entry.tools ?? [] });
+    return respond([]);
+  }
+  if (args[0] === 'agent' && args[1] === 'connector') {
+    const action = args[2];
+    const botId = args[3];
+    const slug = args[4];
+    const policies = (state.accountConnectors ??= {})[botId] ??= {};
+    if (action === 'list') return respond(Object.values(policies));
+    if (action === 'add' || action === 'update') {
+      if (behavior.failConnectorAdd) return failWith(behavior.failConnectorAdd.code, behavior.failConnectorAdd.message);
+      const allow = args.includes('--allow') ? option('--allow').split(',').filter(Boolean) : [];
+      const deny = args.includes('--deny') ? option('--deny').split(',').filter(Boolean) : [];
+      policies[slug] = { slug, allow, deny };
+      save();
+      return respond(policies[slug]);
+    }
+    if (action === 'rm') {
+      delete policies[slug];
+      save();
+      return respond({});
+    }
+  }
 
   const scopedMcp = args[0] === 'agent' && args[1] === 'mcp';
   if (args[0] === 'mcp' || scopedMcp) {
@@ -45,6 +83,7 @@ function fakeCli() {
       return respond({});
     }
     if (action === 'add') {
+      if (behavior.failMcpAdd) return failWith(behavior.failMcpAdd.code, behavior.failMcpAdd.message);
       const server = {
         name: option('--name'),
         slug: option('--slug'),
@@ -63,7 +102,19 @@ function fakeCli() {
     const scope = scopedSkill ? args[3] : 'global';
     const target = args[scopedSkill ? 4 : 2];
     const skills = state.skills[scope] ??= {};
-    if (action === 'list') return respond({ skills: Object.keys(skills) });
+    if (action === 'list') {
+      const gate = behavior.blockSkillList;
+      if (gate && gate.scope === scope && !existsSync(gate.releaseFile)) {
+        writeFileSync(gate.markerFile, 'waiting');
+        const deadline = Date.now() + 3000;
+        const poll = () => {
+          if (existsSync(gate.releaseFile) || Date.now() >= deadline) return respond({ skills: Object.keys(skills) });
+          setTimeout(poll, 15);
+        };
+        return poll();
+      }
+      return respond({ skills: Object.keys(skills) });
+    }
     if (action === 'show') return respond(skills[target] ?? null);
     if (action === 'remove') {
       delete skills[target];
@@ -79,6 +130,11 @@ function fakeCli() {
       return respond({});
     }
     if (action === 'import') {
+      const f = behavior.failSkillImport;
+      if (f && (!f.scope || f.scope === scope)) {
+        if (f.once) { delete behavior.failSkillImport; saveBehavior(); }
+        return failWith(f.code, f.message);
+      }
       const md = readFileSync(target + '/SKILL.md', 'utf8');
       const match = /^name:\s*(.+)$/m.exec(md);
       const name = (match ? match[1] : target.split('/').pop()).trim();
@@ -126,7 +182,7 @@ async function setupFixture(t, extraOptions = {}) {
     writeFile(join(directory, 'cli-commands.jsonl'), ''),
     writeFile(
       cli,
-      '#!/usr/bin/env node\nconst {appendFileSync,cpSync,mkdirSync,readFileSync,writeFileSync}=require("node:fs");\n(' + fakeCli.toString() + ')();\n',
+      '#!/usr/bin/env node\nconst {appendFileSync,cpSync,existsSync,mkdirSync,readFileSync,writeFileSync}=require("node:fs");\n(' + fakeCli.toString() + ')();\n',
       { mode: 0o700 },
     ),
   ]);
@@ -536,4 +592,387 @@ test('symlinked skill directory detects realpath changes and retries orphaned re
   await saveManagedState(f.stateFile, orphanState);
   await f.create().syncAll();
   assert.equal((await f.snapshot()).skills['global:old-sym-skill'], undefined);
+});
+
+test('H2: partial skill file-change preserves other-Bot retry scopes and interrupted full scan resumes as full scan', async t => {
+  const waitUntil = async (fn, msg, timeoutMs = 4000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (await fn()) return;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.fail(msg);
+  };
+
+  // Part A: single-Bot skill file-change preserves pending retry scope & retry timer for another Bot.
+  {
+    const port = await freePort();
+    const f = await setupFixture(t, {
+      servicePort: port,
+      syncSkills: true,
+      skillsScope: 'agents',
+      targetAgents: ['agt-alpha', 'agt-beta'],
+      resourceAssignments: {
+        'agt-alpha': { skills: ['skill-a'] },
+        'agt-beta': { skills: ['skill-b'] },
+      },
+    });
+    const cliState = JSON.parse(await readFile(join(f.directory, 'cli-state.json'), 'utf8'));
+    cliState.bots = ['agt-alpha', 'agt-beta'].map(id => ({
+      id, name: id, modelPreference: { runtime: 'pi-agent', connectionSlug: DEFAULTS.connectionSlug, model: 'baseline' },
+    }));
+    await writeFile(join(f.directory, 'cli-state.json'), JSON.stringify(cliState));
+    await writeFile(join(f.directory, 'cli-behavior.json'), JSON.stringify({
+      failSkillImport: { scope: 'agt-beta', code: 'ETIMEDOUT', message: 'timed out', once: true },
+    }));
+    for (const name of ['skill-a', 'skill-b']) {
+      const dir = join(f.paths.librarySkills, name);
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, 'SKILL.md'), `---\nname: ${name}\n---\n# ${name} v1\n`);
+    }
+    await writeFile(f.paths.library, JSON.stringify({
+      mcp: [],
+      skills: [{ name: 'skill-a', agents: ['ducoro'] }, { name: 'skill-b', agents: ['ducoro'] }],
+      subagents: null,
+      instructions: null,
+    }));
+
+    const engine = f.create();
+    try {
+      await engine.start();
+      await waitUntil(async () => Boolean((await f.snapshot()).skills['agt-alpha:skill-a']), 'initial alpha skill imported');
+      const alphaHash1 = (await f.snapshot()).skills['agt-alpha:skill-a'].hash;
+      assert.equal((await f.snapshot()).skills['agt-beta:skill-b'], undefined);
+
+      // Trigger a single-Bot file change for skill-a before agt-beta's retry timer fires.
+      await writeFile(join(f.paths.librarySkills, 'skill-a', 'SKILL.md'), '---\nname: skill-a\n---\n# skill-a v2\n');
+      await waitUntil(async () => {
+        const snap = await f.snapshot();
+        return snap.skills['agt-alpha:skill-a']?.hash !== alphaHash1 &&
+          Boolean(snap.skills['agt-beta:skill-b']) &&
+          engine.getReport().features.skills.status === 'configured';
+      }, 'skill-a updated and agt-beta retry timer preserved to import skill-b');
+    } finally {
+      await engine.stop();
+    }
+  }
+
+  // Part B: interrupted full skill scan resumes as a full scan even when resumed by a single-skill change.
+  {
+    const port = await freePort();
+    const f = await setupFixture(t, {
+      servicePort: port,
+      syncSkills: true,
+      skillsScope: 'agents',
+      targetAgents: ['agt-alpha', 'agt-beta'],
+      resourceAssignments: {
+        'agt-alpha': { skills: ['skill-a'] },
+        'agt-beta': { skills: ['skill-b'] },
+      },
+    });
+    const cliState = JSON.parse(await readFile(join(f.directory, 'cli-state.json'), 'utf8'));
+    cliState.bots = ['agt-alpha', 'agt-beta'].map(id => ({
+      id, name: id, modelPreference: { runtime: 'pi-agent', connectionSlug: DEFAULTS.connectionSlug, model: 'baseline' },
+    }));
+    await writeFile(join(f.directory, 'cli-state.json'), JSON.stringify(cliState));
+    const markerFile = join(f.directory, 'beta-listing.marker');
+    const releaseFile = join(f.directory, 'beta-listing.release');
+    await writeFile(join(f.directory, 'cli-behavior.json'), JSON.stringify({
+      blockSkillList: { scope: 'agt-beta', markerFile, releaseFile },
+    }));
+    for (const name of ['skill-a', 'skill-b']) {
+      const dir = join(f.paths.librarySkills, name);
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, 'SKILL.md'), `---\nname: ${name}\n---\n# ${name} v1\n`);
+    }
+    await writeFile(f.paths.library, JSON.stringify({
+      mcp: [],
+      skills: [{ name: 'skill-a', agents: ['ducoro'] }, { name: 'skill-b', agents: ['ducoro'] }],
+      subagents: null,
+      instructions: null,
+    }));
+
+    const engine = f.create();
+    try {
+      await engine.start();
+      await waitUntil(async () => {
+        try { await stat(markerFile); return true; } catch { return false; }
+      }, 'startup scan reached agt-beta skill list');
+
+      // Modify only skill-a while startup full scan is mid-flight so startup is superseded.
+      await writeFile(join(f.paths.librarySkills, 'skill-a', 'SKILL.md'), '---\nname: skill-a\n---\n# skill-a interrupted\n');
+      await new Promise(resolve => setTimeout(resolve, 250));
+      await writeFile(releaseFile, 'go');
+
+      await waitUntil(async () => {
+        const snap = await f.snapshot();
+        return Boolean(snap.skills['agt-alpha:skill-a']) &&
+          Boolean(snap.skills['agt-beta:skill-b']) &&
+          engine.getReport().features.skills.status === 'configured';
+      }, 'interrupted full scan resumed and imported both skill-a and skill-b');
+    } finally {
+      await engine.stop();
+    }
+  }
+});
+
+test('H3: paused and non-temporary failed MCP, skill, and account operations report pending without queueing MCP probes', async t => {
+  // 1. Paused MCP operation -> pending, no mcp add, no mcp probe.
+  {
+    const f = await setupFixture(t, { syncMcp: true });
+    const c1 = { name: 'alpha', transport: 'http', url: 'http://127.0.0.1:19991', agents: ['ducoro'] };
+    await writeFile(f.paths.mcp, JSON.stringify({ mcpServers: { alpha: { type: 'http', url: c1.url } } }));
+    await writeFile(f.paths.library, JSON.stringify({ mcp: [c1], skills: [], subagents: null, instructions: null }));
+    await setOperationControl(f.stateDir, stableRevision(['mcp', 'global', 'magpie-alpha']), true);
+
+    const engine = f.create();
+    await engine.syncAll();
+    const cmds = await f.commands();
+    assert.equal(cmds.some(args => args[0] === 'mcp' && args[1] === 'add'), false);
+    assert.equal(cmds.some(args => args[0] === 'mcp' && args[1] === 'probe'), false);
+    assert.equal(engine.getReport().features.mcp.status, 'pending');
+  }
+
+  // 2. Non-temporary failed MCP operation -> Round 2 sees !operation, no probe queued/looped, status pending.
+  {
+    const f = await setupFixture(t, { syncMcp: true });
+    const c1 = { name: 'alpha', transport: 'http', url: 'http://127.0.0.1:19991', agents: ['ducoro'] };
+    await writeFile(f.paths.mcp, JSON.stringify({ mcpServers: { alpha: { type: 'http', url: c1.url } } }));
+    await writeFile(f.paths.library, JSON.stringify({ mcp: [c1], skills: [], subagents: null, instructions: null }));
+    await writeFile(join(f.directory, 'cli-behavior.json'), JSON.stringify({
+      failMcpAdd: { code: 'FORBIDDEN', message: 'forbidden' },
+    }));
+
+    const engine = f.create();
+    await engine.syncAll();
+    assert.equal(engine.getReport().features.mcp.status, 'pending');
+
+    const beforeSecond = (await f.commands()).length;
+    await engine.syncAll('interval');
+    const secondCmds = (await f.commands()).slice(beforeSecond);
+    assert.equal(secondCmds.some(args => args[0] === 'mcp' && (args[1] === 'add' || args[1] === 'probe')), false);
+    assert.equal(engine.getReport().features.mcp.status, 'pending');
+  }
+
+  // 3. Paused and non-temporary failed skill operations -> skills stage stays pending.
+  {
+    const f = await setupFixture(t, { syncSkills: true });
+    const dir = join(f.paths.librarySkills, 'skill-one');
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, 'SKILL.md'), '---\nname: skill-one\n---\n# skill-one\n');
+    await writeFile(f.paths.library, JSON.stringify({
+      mcp: [],
+      skills: [{ name: 'skill-one', agents: ['ducoro'] }],
+      subagents: null,
+      instructions: null,
+    }));
+    await setOperationControl(f.stateDir, stableRevision(['skills', 'global', 'skill-one']), true);
+
+    const engine = f.create();
+    await engine.syncAll();
+    assert.equal((await f.commands()).some(args => args[1] === 'import'), false);
+    assert.equal(engine.getReport().features.skills.status, 'pending');
+
+    // Clear pause and test non-temporary failure.
+    await setOperationControl(f.stateDir, stableRevision(['skills', 'global', 'skill-one']), false);
+    await writeFile(join(f.directory, 'cli-behavior.json'), JSON.stringify({
+      failSkillImport: { code: 'FORBIDDEN', message: 'forbidden' },
+    }));
+    await engine.syncAll();
+    assert.equal(engine.getReport().features.skills.status, 'pending');
+
+    const beforeSecond = (await f.commands()).length;
+    await engine.syncAll('interval');
+    const secondCmds = (await f.commands()).slice(beforeSecond);
+    assert.equal(secondCmds.some(args => args[1] === 'import'), false);
+    assert.equal(engine.getReport().features.skills.status, 'pending');
+  }
+
+  // 4. Paused and non-temporary failed account operation -> overrides healthy library MCP to pending.
+  {
+    const f = await setupFixture(t, {
+      syncMcp: true,
+      accountConnectors: { 'agt-alpha': { github: { allow: ['read'], deny: [] } } },
+    });
+    const cliState = JSON.parse(await readFile(join(f.directory, 'cli-state.json'), 'utf8'));
+    cliState.bots = [{
+      id: 'agt-alpha', name: 'agt-alpha',
+      modelPreference: { runtime: 'pi-agent', connectionSlug: DEFAULTS.connectionSlug, model: 'baseline' },
+    }];
+    await writeFile(join(f.directory, 'cli-state.json'), JSON.stringify(cliState));
+    const c1 = { name: 'alpha', transport: 'http', url: 'http://127.0.0.1:19991', agents: ['ducoro'] };
+    await writeFile(f.paths.mcp, JSON.stringify({ mcpServers: { alpha: { type: 'http', url: c1.url } } }));
+    await writeFile(f.paths.library, JSON.stringify({ mcp: [c1], skills: [], subagents: null, instructions: null }));
+    await writeFile(join(f.directory, 'cli-behavior.json'), JSON.stringify({
+      accountCatalog: { github: { status: 'connected', tools: [{ slug: 'read' }] } },
+      failConnectorAdd: { code: 'FORBIDDEN', message: 'forbidden' },
+    }));
+    await setOperationControl(f.stateDir, stableRevision(['accounts', 'agt-alpha', 'github']), true);
+
+    const engine = f.create();
+    await engine.syncAll();
+    assert.equal((await f.commands()).some(args => args[0] === 'agent' && args[1] === 'connector' && args[2] === 'add'), false);
+    assert.equal(engine.getReport().features.mcp.status, 'pending');
+
+    await setOperationControl(f.stateDir, stableRevision(['accounts', 'agt-alpha', 'github']), false);
+    await engine.syncAll();
+    assert.equal(engine.getReport().features.mcp.status, 'pending');
+
+    const beforeSecond = (await f.commands()).length;
+    await engine.syncAll('interval');
+    assert.equal((await f.commands()).slice(beforeSecond).some(args => args[2] === 'add' && args[1] === 'connector'), false);
+    assert.equal(engine.getReport().features.mcp.status, 'pending');
+  }
+});
+
+test('H4: dryRun does not create, modify, or delete stateDir/skill-artifacts', async t => {
+  const f = await setupFixture(t, { dryRun: true, syncSkills: true });
+  const dir = join(f.paths.librarySkills, 'skill-one');
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, 'SKILL.md'), '---\nname: skill-one\n---\n# skill-one\n');
+  await writeFile(f.paths.library, JSON.stringify({
+    mcp: [],
+    skills: [{ name: 'skill-one', agents: ['ducoro'] }],
+    subagents: null,
+    instructions: null,
+  }));
+
+  const artifactsDir = join(f.stateDir, 'skill-artifacts');
+  const engine = f.create();
+  await engine.syncAll();
+  await assert.rejects(() => stat(artifactsDir), { code: 'ENOENT' });
+
+  // Existing skill-artifacts contents must remain untouched by dryRun.
+  const sentinelDir = join(artifactsDir, 'existing-artifact');
+  const sentinelFile = join(sentinelDir, 'keep.txt');
+  await mkdir(sentinelDir, { recursive: true });
+  await writeFile(sentinelFile, 'sentinel');
+
+  await engine.syncAll();
+  assert.deepEqual(await readdir(artifactsDir), ['existing-artifact']);
+  assert.equal(await readFile(sentinelFile, 'utf8'), 'sentinel');
+});
+
+test('M1: syncResources invokes pruneSkills once and calls syncSkills with alreadyPruned: true', async () => {
+  let pruneCalls = 0;
+  let syncSkillsExtra = null;
+  const staged = [];
+  const progress = { step: (_name, fn) => fn() };
+  const diagnostics = { stage: (feature, status, details) => staged.push({ feature, status, details }) };
+  const library = { mcp: [], skills: [{ name: 's1' }] };
+  const resourcePlan = { mcpScopes: [], skillScopes: ['global'] };
+  const state = { mcp: {}, skills: {} };
+
+  await syncResources({
+    library,
+    resourcePlan,
+    wants: feature => feature === 'skills',
+    progress,
+    pruneSkills: async () => { pruneCalls++; return true; },
+    syncMcp: async () => ({ incomplete: false }),
+    syncTotal: async () => null,
+    syncSkills: async (_lib, extra) => { syncSkillsExtra = extra; return { incomplete: false }; },
+    diagnostics,
+    state,
+    opts: {},
+    requestRetry: () => {},
+    log: () => {},
+    setTotal: () => {},
+  });
+
+  assert.equal(pruneCalls, 1);
+  assert.deepEqual(syncSkillsExtra, { alreadyPruned: true });
+  assert.deepEqual(staged, [{ feature: 'skills', status: 'configured', details: { targets: ['global'], count: 0 } }]);
+
+  // If pruneSkills returns false, syncSkills is not invoked and stage is marked pending.
+  let syncSkillsCalled = false;
+  staged.length = 0;
+  await syncResources({
+    library,
+    resourcePlan,
+    wants: feature => feature === 'skills',
+    progress,
+    pruneSkills: async () => false,
+    syncMcp: async () => ({ incomplete: false }),
+    syncTotal: async () => null,
+    syncSkills: async () => { syncSkillsCalled = true; return { incomplete: false }; },
+    diagnostics,
+    state,
+    opts: {},
+    requestRetry: () => {},
+    log: () => {},
+    setTotal: () => {},
+  });
+  assert.equal(syncSkillsCalled, false);
+  assert.equal(staged[0].status, 'pending');
+});
+
+test('M2: sourceFingerprint skips .git and node_modules and detects sub-millisecond mtimeNs changes', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'magpie-ducoro-fp-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const skillFile = join(dir, 'SKILL.md');
+  await writeFile(skillFile, '# skill\n');
+  await mkdir(join(dir, '.git'), { recursive: true });
+  await writeFile(join(dir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  await mkdir(join(dir, 'node_modules', 'pkg'), { recursive: true });
+  await writeFile(join(dir, 'node_modules', 'pkg', 'index.js'), 'module.exports = 1;\n');
+
+  const fp1 = await sourceFingerprint([dir]);
+  assert.equal(fp1.includes('.git'), false);
+  assert.equal(fp1.includes('node_modules'), false);
+
+  await writeFile(join(dir, '.git', 'HEAD'), 'ref: refs/heads/other\n');
+  await writeFile(join(dir, 'node_modules', 'pkg', 'index.js'), 'module.exports = 2;\n');
+  assert.equal(await sourceFingerprint([dir]), fp1);
+
+  await utimes(skillFile, 1700000000.0001, 1700000000.0001);
+  const s1 = await stat(skillFile, { bigint: true });
+  const fpA = await sourceFingerprint([dir]);
+  await utimes(skillFile, 1700000000.0002, 1700000000.0002);
+  const s2 = await stat(skillFile, { bigint: true });
+  assert.equal(s1.mtimeMs, s2.mtimeMs);
+  if (s1.mtimeNs !== s2.mtimeNs) {
+    const fpB = await sourceFingerprint([dir]);
+    assert.notEqual(fpA, fpB);
+  }
+});
+
+test('M7: in-flight checkFallback from a stopped generation cannot clobber new generation state', async t => {
+  if (process.getuid?.() === 0) return;
+  const { chmod } = await import('node:fs/promises');
+  const port = await freePort();
+  const f = await setupFixture(t, { servicePort: port, syncMcp: true });
+  await mkdir(f.paths.skills, { recursive: true });
+  await chmod(f.paths.skills, 0o000);
+  t.after(() => chmod(f.paths.skills, 0o700).catch(() => {}));
+
+  const originalSetTimeout = globalThis.setTimeout;
+  const capturedCallbacks = [];
+  globalThis.setTimeout = (fn, delay, ...args) => {
+    if (fn?.name === 'checkFallback') {
+      capturedCallbacks.push(fn);
+      return originalSetTimeout(() => {}, delay);
+    }
+    return originalSetTimeout(fn, delay, ...args);
+  };
+  t.after(() => { globalThis.setTimeout = originalSetTimeout; });
+
+  const engine = f.create();
+  t.after(() => engine.stop());
+
+  await engine.start();
+  assert.equal(capturedCallbacks.length, 1);
+
+  // Start gen-1 checkFallback synchronously so fallbackPromise is active, then race stop() + start().
+  const fallbackRun = capturedCallbacks[0]();
+  const stopPromise = engine.stop();
+  const startPromise = engine.start();
+  await Promise.all([fallbackRun, stopPromise, startPromise]);
+
+  // Gen-2 engine must remain active with watches and a fresh generation checkFallback timer.
+  assert.ok(engine.watchedPaths.length > 0);
+  assert.equal(capturedCallbacks.length, 2);
+
+  await engine.stop();
+  assert.deepEqual(engine.watchedPaths, []);
 });
